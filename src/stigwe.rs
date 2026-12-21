@@ -39,7 +39,7 @@ pub async fn process_stigwe(conn: &Connection, args: &Args) -> Result<()> {
     // STIG↔CWE Data
     let mut stigwe_temp_yaml = NamedTempFile::new()?;
     let metadata = download_file(
-        "https://raw.githubusercontent.com/squinky86/STIGWE/4a52cc1596d2eeec7df9fd9943d63ef71da6ebe5/mappings/mappings.yaml",
+        "https://raw.githubusercontent.com/squinky86/STIGWE/c5066409ef41e8567b4a6941a65532a89e8c0456/mappings/mappings.yaml",
         &mut stigwe_temp_yaml,
         false,
         "Downloading STIGWE YAML file…".to_string(),
@@ -73,7 +73,8 @@ pub fn import_stigwe_yaml(yaml_content: &str, conn: &Connection) -> Result<()> {
         anyhow::bail!("STIGWE mapping feed contained an empty mapping direction");
     }
 
-    // Update STIGCheck CWEId where default mapping exists
+    // A stable SV identifier ends before the revision marker. Matching
+    // arbitrary prefixes would also map e.g. SV-123 to SV-1234r1_rule.
     let bar = ProgressBar::new(mappings.stig_to_cwe.len() as u64);
     let mut on: u32 = 0;
     bar.set_style(
@@ -97,9 +98,9 @@ pub fn import_stigwe_yaml(yaml_content: &str, conn: &Connection) -> Result<()> {
                 conn.execute(
                     "UPDATE STIGCheck
                      SET CWEId = ?1
-                     WHERE DISAId LIKE ?2 ESCAPE '\\'
+                     WHERE (DISAId = ?2 COLLATE NOCASE OR DISAId LIKE ?3 ESCAPE '\\')
                      AND CWEId IS NULL",
-                    params![cwe_id, format!("{}%", escape_like(stig_id))],
+                    params![cwe_id, stig_id, format!("{}r%", escape_like(stig_id))],
                 )?;
             }
         }
@@ -138,12 +139,16 @@ pub fn import_stigwe_yaml(yaml_content: &str, conn: &Connection) -> Result<()> {
                      SET STIGCheckId = (
                          SELECT id
                          FROM STIGCheck
-                         WHERE DISAId LIKE ?1 ESCAPE '\\'
+                         WHERE DISAId = ?1 COLLATE NOCASE OR DISAId LIKE ?3 ESCAPE '\\'
                          ORDER BY id ASC
                          LIMIT 1
                      )
                      WHERE id = ?2",
-                    params![format!("{}%", escape_like(&stig_mapping.id)), cwe_num],
+                    params![
+                        stig_mapping.id,
+                        cwe_num,
+                        format!("{}r%", escape_like(&stig_mapping.id))
+                    ],
                 )?;
             }
         }

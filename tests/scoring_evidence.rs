@@ -232,3 +232,111 @@ fn a_relationship_cycle_cannot_reuse_the_starting_cwes_evidence() {
     let (_dir, db) = fixture(&[(1, 2), (2, 1)], &cves);
     assert_eq!(vector(&db), "N/A");
 }
+
+fn lookup(db: &Path, id: &str) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_stitch-score"))
+        .arg("--db")
+        .arg(db)
+        .arg(id)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn unscored_cve_does_not_report_default_metrics_as_a_perfect_ten() {
+    let (_dir, db) = fixture(&[], &[]);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO Vulnerability (NVDId) VALUES ('CVE-2026-00001')",
+            [],
+        )
+        .unwrap();
+    let result = lookup(&db, "CVE-2026-00001");
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("no primary CVSS score"));
+}
+
+#[test]
+fn cve_prefers_primary_mapping_and_does_not_invent_a_missing_one() {
+    let (_dir, db) = fixture(&[], &[TestCve::new(1, &[1, 2]), TestCve::new(2, &[])]);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE MapVulnerabilityWeakness SET `Primary` = 0 WHERE WeaknessId = 1",
+            [],
+        )
+        .unwrap();
+    for (id, expected) in [("CVE-2026-00001", "2"), ("CVE-2026-00002", "")] {
+        let result = lookup(&db, id);
+        assert!(result.status.success());
+        let row = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .from_reader(result.stdout.as_slice())
+            .records()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&row[0], expected);
+        if expected.is_empty() {
+            for i in [1, 2, 4, 5, 6, 7] {
+                assert!(row[i].is_empty());
+            }
+        }
+        assert!(row[8].parse::<f64>().unwrap() > 0.0);
+    }
+}
+
+#[test]
+fn supplemental_mappings_are_optional_and_ambiguous_rules_are_rejected() {
+    let cves: Vec<_> = (1..=5).map(|id| TestCve::new(id, &[1])).collect();
+    let (_dir, db) = fixture(&[], &cves);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "UPDATE STIGCheck SET CWEId = 1;
+         INSERT INTO STIGCheck (STIGId, DISAId, Severity, CWEId)
+           VALUES (1, 'SV-12r3_rule', 'low', 1);
+         UPDATE Weakness SET STIGCheckId = NULL WHERE id = 1;",
+    )
+    .unwrap();
+    let all = lookup(&db, "CWES");
+    assert!(all.status.success());
+    let row = csv::Reader::from_reader(all.stdout.as_slice())
+        .records()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(&row[0], "1");
+    assert!(row[4].is_empty() && row[7].is_empty());
+    assert_eq!(&row[3], vector(&db));
+    let ambiguous = lookup(&db, "SV-1");
+    assert!(!ambiguous.status.success());
+    assert!(ambiguous.stdout.is_empty());
+    let exact = lookup(&db, "SV-12r3_rule");
+    assert!(exact.status.success());
+    assert!(String::from_utf8_lossy(&exact.stdout).contains("SV-12r3_rule"));
+}
+
+#[test]
+fn only_base_metrics_are_required_and_verbose_zero_explains_inherited_evidence() {
+    let cves: Vec<_> = (1..=5).map(|id| TestCve::new(id, &[2])).collect();
+    let (_dir, db) = fixture(&[(1, 2)], &cves);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "UPDATE Vulnerability SET exploitMaturity = NULL, modifiedAttackVector = NULL;
+         UPDATE Weakness SET confidentiality = 0 WHERE id = 1;",
+    )
+    .unwrap();
+    let trace = score(&db, true);
+    assert!(trace.contains("Source CWE-2"));
+    assert!(trace.contains("0 direct CVEs"));
+    assert!(trace.contains("below 0.33"));
+    assert!(trace.contains("Base Score: 0.0"));
+    conn.execute(
+        "UPDATE Weakness SET integrity = 0, availability = 0 WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    assert!(score(&db, true).contains("declared scopes enable no vulnerable-system impacts"));
+}

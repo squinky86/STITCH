@@ -8,8 +8,10 @@ use stitch::{
     stigwe::import_stigwe_yaml,
 };
 
-// Expected defaults from STIGWE's CWE 5.0 update. CWE-1468 is a view.
-const NEW_CWE_DEFAULTS: &[(u32, &str)] = &[
+// Directional defaults from the pinned STIGWE CWE 5.1 mappings.
+const CWE_DEFAULTS: &[(u32, &str)] = &[
+    (20, "SV-222609"),
+    (354, "SV-222509"),
     (1461, "SV-222648"),
     (1462, "SV-222580"),
     (1463, "SV-222389"),
@@ -25,9 +27,10 @@ const NEW_CWE_DEFAULTS: &[(u32, &str)] = &[
     (1474, "SV-222605"),
     (1475, "SV-222395"),
     (1476, "SV-222667"),
+    (1478, "SV-222606"),
 ];
 
-const CHANGED_STIG_DEFAULTS: &[(&str, u32)] = &[
+const STIG_DEFAULTS: &[(&str, u32)] = &[
     ("SV-222389", 1463),
     ("SV-222390", 1463),
     ("SV-222391", 1464),
@@ -41,10 +44,14 @@ const CHANGED_STIG_DEFAULTS: &[(&str, u32)] = &[
     ("SV-222568", 404),
     ("SV-222578", 1465),
     ("SV-222582", 1467),
+    ("SV-222606", 20),
+    ("SV-222609", 20),
+    ("SV-222627", 1188),
+    ("SV-222645", 353),
 ];
 
-fn check_defaults(conn: &Connection) {
-    for (cwe, stig) in NEW_CWE_DEFAULTS {
+fn check_mappings(conn: &Connection, cwe_defaults: &[(u32, &str)], stig_defaults: &[(&str, u32)]) {
+    for (cwe, stig) in cwe_defaults {
         let actual: String = conn
             .query_row(
                 "SELECT s.DISAId FROM Weakness w JOIN STIGCheck s ON s.id = w.STIGCheckId WHERE w.id = ?1",
@@ -55,7 +62,7 @@ fn check_defaults(conn: &Connection) {
             "CWE-{cwe}: {actual}"
         );
     }
-    for (stig, cwe) in CHANGED_STIG_DEFAULTS {
+    for (stig, cwe) in stig_defaults {
         let actual: u32 = conn
             .query_row(
                 "SELECT CWEId FROM STIGCheck WHERE DISAId LIKE ?1",
@@ -102,7 +109,7 @@ fn insert_scored_cves(conn: &Connection, weakness_id: u32) {
             .iter()
             .map(|name| {
                 Value::Text(match name.as_str() {
-                    "NVDId" => format!("CVE-2026-{n:04}"),
+                    "NVDId" => format!("CVE-2026-{weakness_id:04}{n}"),
                     "attackVector" => "NETWORK".into(),
                     "attackComplexity" => "LOW".into(),
                     "attackRequirements"
@@ -134,7 +141,7 @@ fn insert_scored_cves(conn: &Connection, weakness_id: u32) {
 }
 
 #[test]
-fn cwe_v5_mappings_and_scoring_work_together() {
+fn cwe_v51_mappings_and_scoring_work_together() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("cwe5.db");
     let build = create_database(db.to_str().unwrap()).unwrap();
@@ -145,10 +152,12 @@ fn cwe_v5_mappings_and_scoring_work_together() {
         INSERT INTO RMFFamily (id, abbr, name) VALUES (1, 'AC', 'Fixture');
         INSERT INTO RMFControl (id, RMFFamilyId, number, name, description) VALUES (1, 1, 'AC-12', 'Fixture', 'Fixture');
         INSERT INTO RMFCCI (id, RMFControlId, definition) VALUES (1, 1, 'Fixture');").unwrap();
-    let stigs: BTreeSet<_> = NEW_CWE_DEFAULTS
+    // A rule with a longer numerical ID must not match SV-222606.
+    conn.execute("INSERT INTO STIGCheck (STIGId, DISAId, Severity) VALUES (1, 'SV-2226060r1_rule', 'medium')", []).unwrap();
+    let stigs: BTreeSet<_> = CWE_DEFAULTS
         .iter()
         .map(|(_, stig)| stig)
-        .chain(CHANGED_STIG_DEFAULTS.iter().map(|(stig, _)| stig))
+        .chain(STIG_DEFAULTS.iter().map(|(stig, _)| stig))
         .collect();
     for stig in stigs {
         conn.execute(
@@ -163,13 +172,20 @@ fn cwe_v5_mappings_and_scoring_work_together() {
         .unwrap();
     }
     import_stigwe_yaml(include_str!("fixtures/stigwe_cwe_v5_excerpt.yaml"), conn).unwrap();
-    check_defaults(conn);
+    check_v51(conn);
+    assert!(
+        conn.query_row(
+            "SELECT CWEId IS NULL FROM STIGCheck WHERE DISAId = 'SV-2226060r1_rule'",
+            [],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
 
-    // Five synthetic CVEs on the new session-management class exercise ancestor
-    // fallback for CWE-1463 and its STIG, without depending on NVD's live scores.
-    insert_scored_cves(conn, 1462);
-    // Give non-scoreable entries a mapping so the CLI reaches its type checks.
-    conn.execute("UPDATE Weakness SET STIGCheckId = (SELECT STIGCheckId FROM Weakness WHERE id = 1463) WHERE id IN (613, 1451, 1468)", []).unwrap();
+    // Only the source parents supply evidence. No direct CVEs are needed.
+    for parent in [664, 732, 668, 1462] {
+        insert_scored_cves(conn, parent);
+    }
     build.publish().unwrap();
 
     let cwe = score(&db, "CWE-1463", false);
@@ -187,104 +203,64 @@ fn cwe_v5_mappings_and_scoring_work_together() {
         "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:N/SC:N/SI:N/SA:N"
     );
     assert!(record[8].parse::<f64>().unwrap() > 0.0);
-    // CWE-1464 is a Base with no declared scopes. Missing catalog data must
-    // not suppress the impacts from the same ancestor's CVE evidence.
-    let invalidation = score(&db, "CWE-1464", false);
-    let record = csv::ReaderBuilder::new()
-        .has_headers(false)
-        .from_reader(invalidation.as_bytes())
-        .records()
-        .next()
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        &record[3],
-        "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
-    );
-    assert!(record[8].parse::<f64>().unwrap() > 0.0);
+    assert!(score(&db, "CWE-1464", false).contains("/VC:H/VI:H/VA:N/"));
+    assert!(score(&db, "CWE-378", false).contains("/VC:H/VI:H/VA:H/"));
+    assert!(score(&db, "CWE-379", false).contains("/VC:H/VI:N/VA:N/"));
     assert!(score(&db, "CWE-1463", true).contains("3.1: Found 5 CVSS 4.0 CVEs."));
     assert!(score(&db, "CWE-613", true).contains("Deprecated CWEs cannot be scored."));
-    assert!(score(&db, "CWE-1451", true).contains("Groupings/categories cannot be scored."));
+    assert!(score(&db, "CWE-1451", true).contains("Groupings cannot be scored."));
     assert!(score(&db, "CWE-1468", true).contains("Views cannot be scored."));
-}
 
-#[test]
-fn cwe_379_override_restores_scoring_through_its_former_grandparent() {
-    check_temporary_file_override(
-        379,
-        "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N",
-    );
-}
-
-#[test]
-fn cwe_378_override_restores_scoring_through_its_former_grandparent() {
-    check_temporary_file_override(
-        378,
-        "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
-    );
-}
-
-fn check_temporary_file_override(cwe: u32, expected_vector: &str) {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("temporary-files.db");
-    let build = create_database(db.to_str().unwrap()).unwrap();
-    let conn = build.connection();
-    import_cwe_xml(
-        include_str!("fixtures/cwe_temporary_files_excerpt.xml"),
-        conn,
-        false,
-    )
-    .unwrap();
-    conn.execute_batch(
-        "INSERT INTO STIG (id, title) VALUES (1, 'Fixture');
-         INSERT INTO STIGCheck (id, STIGId, DISAId, Severity)
-             VALUES (1, 1, 'SV-222393r1_rule', 'medium');
-         INSERT INTO RMFFamily (id, abbr, name) VALUES (1, 'AC', 'Fixture');
-         INSERT INTO RMFControl (id, RMFFamilyId, number, name, description)
-             VALUES (1, 1, 'AC-16', 'Fixture', 'Fixture');
-         INSERT INTO RMFCCI (id, RMFControlId, definition) VALUES (1, 1, 'Fixture');
-         INSERT INTO MapSTIGCheckCCI (STIGCheckId, CCIId) VALUES (1, 1);",
-    )
-    .unwrap();
-    conn.execute("UPDATE STIGCheck SET CWEId = ?1 WHERE id = 1", [cwe])
-        .unwrap();
-    conn.execute("UPDATE Weakness SET STIGCheckId = 1 WHERE id = ?1", [cwe])
-        .unwrap();
-    insert_scored_cves(conn, 668);
-    // Secondary direct mappings must not bypass the existing evidence policy.
-    conn.execute(
-        "INSERT INTO MapVulnerabilityWeakness (VulnerabilityId, WeaknessId, `Primary`)
-         SELECT id, ?1, 0 FROM Vulnerability;",
-        [cwe],
-    )
-    .unwrap();
-    build.publish().unwrap();
-
-    let identifier = format!("CWE-{cwe}");
-    let output = score(&db, &identifier, false);
-    let record = csv::ReaderBuilder::new()
-        .has_headers(false)
-        .from_reader(output.as_bytes())
+    let output = score(&db, "CWES", false);
+    let records = csv::Reader::from_reader(output.as_bytes())
         .records()
-        .next()
-        .unwrap()
+        .collect::<csv::Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(&record[0], cwe.to_string());
-    assert_eq!(&record[3], expected_vector);
-    assert!(record[8].parse::<f64>().unwrap() > 0.0);
-    assert_eq!(output, score(&db, "SV-222393", false));
-    assert!(score(&db, &identifier, true).contains("3.1: Found 5 CVSS 4.0 CVEs."));
+    assert_eq!(records.len(), 39);
+    assert!(records.iter().all(|r| !matches!(
+        &r[0],
+        "377" | "613" | "1000" | "1003" | "1451" | "1468" | "1477"
+    )));
+    let persistence = records.iter().find(|r| &r[0] == "1478").unwrap();
+    assert_eq!(&persistence[4], "SV-222606r1_rule");
+    assert_eq!(
+        &persistence[3],
+        "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+    );
+    assert_eq!(&persistence[8], "9.3");
+    assert!(score(&db, "CWE-1477", true).contains("Views cannot be scored."));
+    // CWE-1478 maps to this rule, but is secondary in the reverse direction.
+    let rule = score(&db, "SV-222606r1_rule", false);
+    assert!(rule.starts_with("\"20\","));
+    assert!(rule.contains("SV-222606r1_rule"));
+}
 
-    // Removing just the local edge reproduces the original N/A failure.
-    Connection::open(&db)
-        .unwrap()
-        .execute(
-            "DELETE FROM WeaknessRelationship
-         WHERE source_id = ?1 AND target_id = 668 AND nature = 'ChildOf' AND view_id = 1000",
-            [cwe],
-        )
-        .unwrap();
-    assert!(score(&db, &identifier, false).contains("\"N/A\""));
+fn check_v51(conn: &Connection) {
+    // Each weakness must have exactly its published View 1000 parent.
+    for (child, expected) in [(378, 732), (379, 668), (1478, 664)] {
+        let parents = conn
+            .prepare(
+                "SELECT target_id FROM WeaknessRelationship
+             WHERE source_id = ?1 AND nature = 'ChildOf' AND view_id = 1000",
+            )
+            .unwrap()
+            .query_map([child], |row| row.get::<_, u32>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(parents, [expected], "CWE-{child}");
+    }
+    for (id, expected) in [(1464, (true, true, false)), (1478, (true, true, true))] {
+        let impacts: (bool, bool, bool) = conn
+            .query_row(
+                "SELECT confidentiality, integrity, availability FROM Weakness WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(impacts, expected, "CWE-{id}");
+    }
+    check_mappings(conn, CWE_DEFAULTS, STIG_DEFAULTS);
 }
 
 fn zip_xml(path: &str) -> String {
@@ -315,20 +291,48 @@ fn full_cwe_v5_and_stigwe_catalogs() {
     import_cwe_xml(&cwe, &conn, false).unwrap();
     import_stig_xml(stig.as_bytes(), &conn).unwrap();
     import_stigwe_yaml(&mappings, &conn).unwrap();
-    check_defaults(&conn);
+    check_v51(&conn);
+    check_mappings(
+        &conn,
+        &[],
+        &[
+            ("SV-222501", 284),
+            ("SV-222502", 284),
+            ("SV-222503", 284),
+            ("SV-222504", 284),
+            ("SV-222505", 284),
+            ("SV-222535", 284),
+            ("SV-222551", 522),
+            ("SV-222552", 287),
+            ("SV-222553", 299),
+            ("SV-222567", 362),
+            ("SV-222647", 636),
+            ("SV-222661", 286),
+            ("SV-222662", 1393),
+            ("SV-222665", 1177),
+        ],
+    );
+    let inactive: u32 = conn
+        .query_row(
+            "SELECT count(*) FROM STIGCheck s JOIN Weakness w ON s.CWEId = w.id
+             WHERE w.view OR w.category OR w.name LIKE 'DEPRECATED%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(inactive, 0);
     for (query, expected) in [
-        ("SELECT count(*) FROM Weakness", 1477),
+        ("SELECT count(*) FROM Weakness", 1479),
         ("SELECT count(*) FROM Weakness WHERE category = 1", 431),
-        ("SELECT count(*) FROM Weakness WHERE view = 1", 62),
+        ("SELECT count(*) FROM Weakness WHERE view = 1", 63),
         (
             "SELECT count(*) FROM Weakness WHERE category = 0 AND view = 0 AND name NOT LIKE 'DEPRECATED%'",
-            956,
+            957,
         ),
-        // 1,622 source relationships plus the two temporary-file overrides.
-        ("SELECT count(*) FROM WeaknessRelationship", 1624),
+        ("SELECT count(*) FROM WeaknessRelationship", 1630),
         (
-            "SELECT count(*) FROM WeaknessRelationship WHERE source_id IN (378, 379) AND target_id = 668 AND nature = 'ChildOf' AND view_id = 1000",
-            2,
+            "SELECT count(*) FROM Weakness WHERE STIGCheckId IS NOT NULL",
+            1262,
         ),
         ("SELECT count(*) FROM STIGCheck", 286),
         ("SELECT count(*) FROM STIGCheck WHERE CWEId IS NULL", 0),

@@ -22,7 +22,7 @@ pub struct Weakness {
     pub name: String,
     pub abstraction: String,
     pub description: String,
-    pub category: bool, // Category (schema 7) or Grouping (schema 8)
+    pub category: bool, // Grouping in the CWE catalog
     pub view: bool,     // is a view?
     pub extended_description: String,
     pub confidentiality: bool,
@@ -82,7 +82,7 @@ async fn cwe_parse_and_populate_database(
     import_cwe_xml(&xml_content, conn, args.verbose)
 }
 
-/// Import a CWE catalog in schema 7.x or 8.x format.
+/// Import the current MITRE CWE catalog.
 pub fn import_cwe_xml(xml_content: &str, conn: &Connection, verbose: bool) -> Result<()> {
     let (cwe_entries, relationships) = parse_cwe_xml(xml_content, verbose)?;
     cwe_insert_data_to_database(conn, &cwe_entries, &relationships)
@@ -120,9 +120,9 @@ pub fn parse_cwe_xml(
                 element_path.push(current_element.clone());
 
                 match current_element.as_str() {
-                    "Weakness" | "Category" | "Grouping" | "View" if element_path.len() == 3 => {
+                    "Weakness" | "Grouping" | "View" if element_path.len() == 3 => {
                         let mut weakness = Weakness::default();
-                        if matches!(current_element.as_str(), "Category" | "Grouping") {
+                        if current_element == "Grouping" {
                             weakness.category = true;
                         }
                         if current_element == "View" {
@@ -139,7 +139,7 @@ pub fn parse_cwe_xml(
                                 "Abstraction" => {
                                     weakness.abstraction = value.to_string();
                                 }
-                                "ID" => weakness.id = value.parse::<u32>().unwrap_or(0),
+                                "ID" => weakness.id = value.parse().context("Invalid CWE ID")?,
                                 "Name" => {
                                     weakness.name = quick_xml::escape::unescape(value)?.into_owned()
                                 }
@@ -183,18 +183,25 @@ pub fn parse_cwe_xml(
 
                                 match key {
                                     "CWE_ID" => {
-                                        relationship.target_id = value.parse::<u32>().unwrap_or(0);
+                                        relationship.target_id =
+                                            value.parse().context("Invalid relationship CWE_ID")?;
                                     }
                                     "Nature" => relationship.nature = value.to_string(),
                                     "View_ID" => {
-                                        relationship.view_id = value.parse::<u32>().unwrap_or(0);
+                                        relationship.view_id = value
+                                            .parse()
+                                            .context("Invalid relationship View_ID")?;
                                     }
                                     _ => {}
                                 }
                             }
-                            if relationship.target_id != 0 && !relationship.nature.is_empty() {
-                                relationships.push(relationship);
+                            if relationship.target_id == 0
+                                || relationship.view_id == 0
+                                || relationship.nature.is_empty()
+                            {
+                                anyhow::bail!("Incomplete relationship for CWE-{}", weakness.id);
                             }
+                            relationships.push(relationship);
                         }
                     }
                     _ => {}
@@ -212,16 +219,14 @@ pub fn parse_cwe_xml(
             Ok(Event::End(ref e)) => {
                 let tag_name = e.local_name().as_ref().to_owned();
                 match tag_name.as_str() {
-                    "Weakness" | "Category" | "Grouping" | "View" if element_path.len() == 3 => {
+                    "Weakness" | "Grouping" | "View" if element_path.len() == 3 => {
                         if let Some(mut weakness) = current_weakness.take() {
                             if verbose {
                                 p(format!("Parsed: CWE-{}", weakness.id).as_str(), true);
                             }
-                            // Missing scopes mean unknown impact, regardless of
-                            // abstraction (e.g. CWE-1464 is a Base in CWE 5.0).
-                            // Let the CVE evidence determine each impact instead
-                            // of forcing it to NONE. Explicit non-CIA scopes still
-                            // retain their declared meaning.
+                            // When a weakness has no declared scope, let the
+                            // selected CVEs determine its impacts. An explicit
+                            // Other scope is still a declaration.
                             if !weakness.category && !weakness.view && !has_scope {
                                 weakness.confidentiality = true;
                                 weakness.integrity = true;
@@ -297,8 +302,14 @@ pub fn parse_cwe_xml(
         buf.clear();
     }
 
+    if !element_path.is_empty() {
+        anyhow::bail!(
+            "Unexpected end of CWE XML inside {}",
+            element_path.join("/")
+        );
+    }
     if cwe_entries.is_empty() {
-        anyhow::bail!("CWE feed contained no weaknesses, categories, or views");
+        anyhow::bail!("CWE feed contained no weaknesses, groupings, or views");
     }
     let mut ids = std::collections::HashSet::with_capacity(cwe_entries.len());
     for entry in &cwe_entries {
@@ -310,62 +321,7 @@ pub fn parse_cwe_xml(
         }
     }
 
-    apply_temporary_file_parent_overrides(&cwe_entries, &mut relationships, verbose);
-
     Ok((cwe_entries, relationships))
-}
-
-fn apply_temporary_file_parent_overrides(
-    entries: &[Weakness],
-    relationships: &mut Vec<WeaknessRelationship>,
-    verbose: bool,
-) {
-    // CWE 5.0 deprecated CWE-377 and removed its ancestry, but left CWE-378
-    // and CWE-379 attached to it. Restore their former grandparent locally.
-    // Keep the source relationship and defer to any upstream parent correction.
-    // See README.md's "Manual CWE overrides" section.
-    let active_weakness = |id| {
-        entries.iter().any(|entry| {
-            entry.id == id
-                && !entry.category
-                && !entry.view
-                && !entry.name.starts_with("DEPRECATED")
-        })
-    };
-    if !active_weakness(668)
-        || !entries.iter().any(|entry| entry.id == 1000 && entry.view)
-        || !entries
-            .iter()
-            .any(|entry| entry.id == 377 && entry.name.starts_with("DEPRECATED"))
-    {
-        return;
-    }
-    for source_id in [378, 379] {
-        if !active_weakness(source_id) {
-            continue;
-        }
-        let mut parents = relationships.iter().filter(|relationship| {
-            relationship.source_id == source_id
-                && relationship.view_id == 1000
-                && relationship.nature == "ChildOf"
-        });
-        if parents.next().is_none_or(|parent| parent.target_id != 377) || parents.next().is_some() {
-            continue;
-        }
-
-        relationships.push(WeaknessRelationship {
-            source_id,
-            target_id: 668,
-            nature: "ChildOf".to_string(),
-            view_id: 1000,
-        });
-        if verbose {
-            p(
-                &format!("Applied manual CWE-{source_id} ChildOf CWE-668 override (View 1000)."),
-                true,
-            );
-        }
-    }
 }
 
 // Chunk sizes chosen to stay well under SQLite's default 32766 host-parameter
@@ -512,6 +468,17 @@ mod tests {
 </Weakness_Catalog>"#;
 
     #[test]
+    fn partial_catalog_or_invalid_parent_cannot_silently_remove_evidence() {
+        for bad_xml in [
+            FIXTURE.split_once("<Views>").unwrap().0.to_string(),
+            FIXTURE.replace("CWE_ID=\"100\"", "CWE_ID=\"bad\""),
+            FIXTURE.replace("View_ID=\"1000\"", ""),
+        ] {
+            assert!(parse_cwe_xml(&bad_xml, false).is_err());
+        }
+    }
+
+    #[test]
     fn class_with_no_scope_defaults_to_all_cia() {
         let (entries, _) = parse(FIXTURE);
         let w = find(&entries, 100);
@@ -563,7 +530,7 @@ mod tests {
         assert!(session.confidentiality && session.integrity && session.availability);
         let invalidation = find(&entries, 1464);
         assert!(
-            invalidation.confidentiality && invalidation.integrity && invalidation.availability
+            invalidation.confidentiality && invalidation.integrity && !invalidation.availability
         );
         let timeout = find(&entries, 1463);
         assert!(timeout.confidentiality && timeout.integrity && !timeout.availability);
@@ -576,86 +543,6 @@ mod tests {
     }
 
     #[test]
-    fn temporary_file_overrides_preserve_source_edges_and_impacts() {
-        let (entries, mut relationships) = parse(include_str!(
-            "../tests/fixtures/cwe_temporary_files_excerpt.xml"
-        ));
-        let parents = |relationships: &[WeaknessRelationship], id| {
-            relationships
-                .iter()
-                .filter(|r| r.source_id == id && r.nature == "ChildOf" && r.view_id == 1000)
-                .map(|r| r.target_id)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(parents(&relationships, 379), vec![377, 668]);
-        assert_eq!(parents(&relationships, 378), vec![377, 668]);
-        let cwe = find(&entries, 378);
-        assert!(cwe.confidentiality && cwe.integrity && cwe.availability);
-        let cwe = find(&entries, 379);
-        assert!(cwe.confidentiality && !cwe.integrity && !cwe.availability);
-        apply_temporary_file_parent_overrides(&entries, &mut relationships, false);
-        for id in [378, 379] {
-            assert_eq!(parents(&relationships, id), vec![377, 668]);
-        }
-    }
-
-    #[test]
-    fn temporary_file_overrides_defer_to_catalog_changes_and_partial_catalogs() {
-        let xml = include_str!("../tests/fixtures/cwe_temporary_files_excerpt.xml");
-        for source_id in [378, 379] {
-            for changed in [
-                xml.replace(
-                    "DEPRECATED: Insecure Temporary File",
-                    "Insecure Temporary File",
-                ),
-                xml.replace("CWE_ID=\"377\"", "CWE_ID=\"664\""),
-                xml.replace(&format!("ID=\"{source_id}\""), "ID=\"999\""),
-                xml.replace("ID=\"668\"", "ID=\"999\""),
-                xml.replace("<View ID=\"1000\"", "<View ID=\"999\""),
-                xml.replace(
-                    "Nature=\"ChildOf\" CWE_ID=\"377\"",
-                    "Nature=\"Overlaps\" CWE_ID=\"377\"",
-                ),
-                xml.replace(
-                    &format!("ID=\"{source_id}\" Name=\""),
-                    &format!("ID=\"{source_id}\" Name=\"DEPRECATED: "),
-                ),
-                xml.replace(
-                    "Name=\"Exposure of Resource",
-                    "Name=\"DEPRECATED: Exposure of Resource",
-                ),
-                xml.replace(
-                    "<Related_Weakness Nature=\"ChildOf\" CWE_ID=\"377\" View_ID=\"1000\" />",
-                    "<Related_Weakness Nature=\"ChildOf\" CWE_ID=\"377\" View_ID=\"1000\" />\
-                 <Related_Weakness Nature=\"ChildOf\" CWE_ID=\"664\" View_ID=\"1000\" />",
-                ),
-            ] {
-                let (_, relationships) = parse(&changed);
-                assert!(
-                    !relationships
-                        .iter()
-                        .any(|r| r.source_id == source_id && r.target_id == 668),
-                    "override should not apply to {changed}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn temporary_file_parent_overrides_apply_independently() {
-        let xml = include_str!("../tests/fixtures/cwe_temporary_files_excerpt.xml");
-        for missing in [378, 379] {
-            let changed = xml.replace(&format!("ID=\"{missing}\""), "ID=\"999\"");
-            let (_, relationships) = parse(&changed);
-            let other = if missing == 378 { 379 } else { 378 };
-            assert!(relationships.iter().any(|r| r.source_id == other
-                && r.target_id == 668
-                && r.nature == "ChildOf"
-                && r.view_id == 1000));
-        }
-    }
-
-    #[test]
     fn nested_descriptions_do_not_replace_the_weakness_description() {
         let (entries, _) = parse(include_str!("../tests/fixtures/cwe_v5_excerpt.xml"));
         assert_eq!(
@@ -665,12 +552,12 @@ mod tests {
     }
 
     #[test]
-    fn legacy_categories_and_rich_text_are_preserved() {
+    fn groupings_and_rich_text_are_preserved() {
         let (entries, _) = parse(
             r#"<Weakness_Catalog xmlns:xhtml="http://www.w3.org/1999/xhtml">
-          <Categories><Category ID="1" Name="A &amp; B">
-            <Summary>A <xhtml:b>category</xhtml:b> &amp; summary.</Summary>
-          </Category></Categories>
+          <Groupings><Grouping ID="1" Name="A &amp; B">
+            <Summary>A <xhtml:b>grouping</xhtml:b> &amp; summary.</Summary>
+          </Grouping></Groupings>
           <Weaknesses><Weakness ID="2" Name="Example" Abstraction="Base">
             <Description>A <xhtml:b>weakness</xhtml:b> &amp; &#x41;<![CDATA[<B>]]>.</Description>
             <Extended_Description><xhtml:p>More details.</xhtml:p></Extended_Description>
@@ -679,7 +566,7 @@ mod tests {
         );
         assert!(find(&entries, 1).category);
         assert_eq!(find(&entries, 1).name, "A & B");
-        assert_eq!(find(&entries, 1).description, "A category & summary.");
+        assert_eq!(find(&entries, 1).description, "A grouping & summary.");
         assert_eq!(find(&entries, 2).description, "A weakness & A<B>.");
         assert_eq!(find(&entries, 2).extended_description, "More details.");
     }

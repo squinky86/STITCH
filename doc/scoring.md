@@ -79,22 +79,17 @@ The CWE and CVE data are indexed from their respective data feed.
 
 ### 4.1.1 CWE Indexing
 
-CWE schema 7 categories and schema 8 groupings share the database's `category`
-flag. Groupings, categories, views, and deprecated entries are not scored.
-Weakness relationships retain their declared nature. The ancestry traversal in
-Section 4.2.1 uses only `ChildOf` relationships within View 1000; `Overlaps`,
-`PeerOf`, and other relationship types do not establish parent/child links.
+The builder imports the current CWE catalog as published. It stores
+`Grouping` entries with the database's `category` flag. Groupings, views,
+and deprecated entries are excluded from score estimates. The traversal
+in Section 4.2.1 follows only `ChildOf` relationships in View 1000.
 
-Local ancestry overrides repair CWE-378 and CWE-379 in CWE 5.0. For each
-weakness independently, when its sole View-1000 `ChildOf` parent is the
-deprecated CWE-377, STITCH adds a `ChildOf` relationship to CWE-668 in View
-1000, preserving the original relationship. Both endpoints must be active
-weaknesses and View 1000 must exist. This restores their former grandparent as
-a scoring parent and defers to a different ancestry supplied by a future catalog.
-See [Manual CWE overrides](../README.md#manual-cwe-overrides) for the rationale
-and the related missing-scope fallback for CWE-1464.
-
-Modifications to the CWE data are made such that CWEs with an `Other` scope and a `Varies by Context` impact are assumed to be able to impact all three factors of Confidentiality, Integrity, and Availability. Additionally, weaknesses for which no scope at all is defined in the source data are allowed to impact all three, regardless of abstraction. This lets the associated CVE evidence determine the impact values rather than treating missing catalog data as evidence of no impact. This fallback was previously limited to Class-abstraction weaknesses; CWE 5.0 also omits scopes for the Base-abstraction CWE-1464. Explicitly listed scopes retain their meaning. Additional scope-to-impact rules are applied:
+Scopes determine which vulnerable-system impact metrics (VC, VI, VA) may
+contribute. An excluded metric is set to `NONE`. The subsequent-system metrics
+(SC, SI, SA) use the CVE evidence directly. If the catalog declares no scopes,
+all three vulnerable-system metrics use the selected CVEs. In CWE 5.1 this
+applies to CWE-1462. An explicit `Other` scope enables all three only when
+the same consequence lists `Varies by Context` as an impact.
 
 * CWEs whose scope is `Authentication` or `Authorization` affect Confidentiality, Integrity, and Availability.
 * CWEs whose scope is `Access Control` affect Confidentiality and Integrity.
@@ -102,13 +97,18 @@ Modifications to the CWE data are made such that CWEs with an `Other` scope and 
 
 ### 4.1.2 CVE Indexing
 
-Only the highest CVSS version of Primary NVD scores are preserved for each CVE. All scores are converted to CVSS Version 4.0.
+For each CVE, STITCH uses the highest CVSS version with a primary score in
+the NVD feed and converts its base metrics to CVSS 4.0. A CVE without a
+primary score has no usable metrics. Such a record is excluded from evidence.
+
+Mapping priority is evaluated separately for each CVE–CWE pair. A pair
+qualifies if at least one source marks it primary, regardless of the order
+of the sources. Secondary-only mappings do not supply evidence.
 
 When the highest Primary score is in CVSS version 3.0 or 3.1, the following conversions are used. All other attributes are copied to the CVSS 4.0 score.
 
 | CVSS 3.0 or 3.1 | CVSS 4.0 |
 | :--- | :--- |
-| Attack Vector (AV) | Access Vector (AV) |
 | AV: `ADJACENT_NETWORK` | AV: `ADJACENT` |
 | UI: `REQUIRED` | UI: `ACTIVE` |
 | S: `CHANGED` | SC, SI, SA: set to C, I, and A respectively |
@@ -118,7 +118,7 @@ When the highest primary score is in CVSS version 2.0, the following conversions
 
 | CVSS 2.0 | CVSS 4.0 |
 | :--- | :--- |
-| Attack Vector (AV) | Access Vector (AV) |
+| Access Vector (AV) | Attack Vector (AV) |
 | AV: `ADJACENT_NETWORK` | AV: `ADJACENT` |
 | Access Complexity (AC) | Attack Complexity (AC) and Attack Requirements (AT) |
 | AC: `LOW` | AC: `LOW`, AT: `NONE` |
@@ -138,6 +138,7 @@ The NVD also keeps up with the following attributes which can assist in CVSS 4.0
 | :--- | :--- |
 | User Interaction Required | User Interaction (UI) |
 | User Interaction Required true | UI: `ACTIVE` |
+
 The Subsystem C, I, and A (SC, SI, SA) values are derived from the three CVSS 2.0 `obtainAllPrivilege` / `obtainUserPrivilege` / `obtainOtherPrivilege` flags as follows. All three SC/SI/SA values are set to the same value in every row.
 
 | `obtainAllPrivilege` | `obtainUserPrivilege` | `obtainOtherPrivilege` | SC, SI, SA |
@@ -235,11 +236,14 @@ CVEs with a Primary NVD Score using CVSS 2.0 mapped to the cousins identified in
 
 ### 4.2.2 Estimating the Score
 
-With the set of CVEs obtained from Section 4.2.1, the parameters for a new CVSS 4.0 score are set.
+STITCH uses the CVEs selected in Section 4.2.1 to estimate the CVSS 4.0 base metrics.
+When two or more values tie for the mode, the first tied value in the following
+order wins. The orders are AV (N, A, L, P), AC (L, H), AT (N, P), PR (N, L, H)
+and UI (N, P, A).
 
 * Attack Vector (AV) is set to the mode of Attack Vectors in the set of CVEs.
 * Attack Complexity (AC) is set to the mode of Attack Complexities in the set of CVEs.
-* Attack Requirements (AR) is set to the mode of Attack Requirements in the set of CVEs.
+* Attack Requirements (AT) is set to the mode of Attack Requirements in the set of CVEs.
 * Privileges Required (PR) is set to the mode of Privileges Required in the set of CVEs.
 * User Interaction (UI) is set to the mode of User Interactions in the set of CVEs.
 * Confidentiality Impact to the Vulnerable System (VC) is set to the categorical mean of Confidentiality Impacts to the Vulnerable System in the set of CVEs. The categorical mean formula is defined in Section 4.2.2.1.
@@ -272,7 +276,7 @@ STITCH includes associating scores against the Application Security and Developm
 
 * Forum of Incident Response and Security Teams, Inc. (FIRST). [CVSS Specification](https://www.first.org/cvss/v4.0/specification-document) V4.0.
 * Hood, Jon. [STIG Weakness Enumerations (STIGWE)](https://www.github.com/squinky86/STIGWE).
-* MITRE Corporation. [Common Weakness Enumeration (CWE)](https://cwe.mitre.org/) V4.20.
+* MITRE Corporation. [Common Weakness Enumeration (CWE)](https://cwe.mitre.org/data/downloads.html) V5.1.
 * National Institute of Standards and Technology (NIST). [National Vulnerability Database (NVD)](https://nvd.nist.gov/).
 * National Institute of Standards and Technology. "Security and Privacy Controls for Information Systems and Organizations." Computer Security Resource Center, Special Publication 800-53, Revision 5, Update 1, U.S. Department of Commerce, 15 Sept. 2020, [https://csrc.nist.gov/pubs/sp/800/53/r5/upd1/final](https://csrc.nist.gov/pubs/sp/800/53/r5/upd1/final).
 * U.S. Department of Defense. [DoD Cyber Exchange](https://public.cyber.mil/).

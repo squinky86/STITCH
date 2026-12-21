@@ -8,8 +8,8 @@ use crate::common::{
 use crate::db::record_source;
 
 use anyhow::{Context, Result, bail};
-use chrono::{Datelike, Utc};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
+use jiff::{Timestamp, tz::TimeZone};
 use rusqlite::{Connection, params_from_iter, types::Value};
 use serde::Deserialize;
 use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -743,7 +743,7 @@ pub async fn process_nvd(conn: &Connection, args: &Args) -> Result<()> {
     // to the consumer running on the main task — Connection is !Send so the
     // consumer must stay here.
     p("Obtaining and parsing NVD data:", true);
-    let current_year = Utc::now().year();
+    let current_year = i32::from(Timestamp::now().to_zoned_datetime(TimeZone::UTC).year());
     let years: Vec<i32> = (2002..=current_year).rev().collect();
     let total_years = years.len();
 
@@ -1113,60 +1113,69 @@ fn nvd_parse_and_populate_database(
 
                 buf_values.push(Value::Text(cve.id.clone()));
                 buf_values.push(Value::Text(description.to_string()));
-                buf_values.push(Value::Text(cvss_v4.attack_vector));
-                buf_values.push(Value::Text(cvss_v4.attack_complexity));
-                buf_values.push(Value::Text(cvss_v4.attack_requirements));
-                buf_values.push(Value::Text(cvss_v4.privileges_required));
-                buf_values.push(Value::Text(cvss_v4.user_interaction));
-                buf_values.push(Value::Text(cvss_v4.vuln_confidentiality_impact));
-                buf_values.push(Value::Text(cvss_v4.vuln_integrity_impact));
-                buf_values.push(Value::Text(cvss_v4.vuln_availability_impact));
-                buf_values.push(Value::Text(cvss_v4.sub_confidentiality_impact));
-                buf_values.push(Value::Text(cvss_v4.sub_integrity_impact));
-                buf_values.push(Value::Text(cvss_v4.sub_availability_impact));
-                buf_values.push(Value::Text(cvss_v4.exploit_maturity));
-                buf_values.push(Value::Text(cvss_v4.confidentiality_requirement));
-                buf_values.push(Value::Text(cvss_v4.integrity_requirement));
-                buf_values.push(Value::Text(cvss_v4.availability_requirement));
-                buf_values.push(Value::Text(cvss_v4.modified_attack_vector));
-                buf_values.push(Value::Text(cvss_v4.modified_attack_complexity));
-                buf_values.push(Value::Text(cvss_v4.modified_attack_requirements));
-                buf_values.push(Value::Text(cvss_v4.modified_privileges_required));
-                buf_values.push(Value::Text(cvss_v4.modified_user_interaction));
-                buf_values.push(Value::Text(cvss_v4.modified_vuln_confidentiality_impact));
-                buf_values.push(Value::Text(cvss_v4.modified_vuln_integrity_impact));
-                buf_values.push(Value::Text(cvss_v4.modified_vuln_availability_impact));
-                buf_values.push(Value::Text(cvss_v4.modified_sub_confidentiality_impact));
-                buf_values.push(Value::Text(cvss_v4.modified_sub_integrity_impact));
-                buf_values.push(Value::Text(cvss_v4.modified_sub_availability_impact));
-                buf_values.push(Value::Text(cvss_v4.safety));
-                buf_values.push(Value::Text(cvss_v4.automatable));
-                buf_values.push(Value::Text(cvss_v4.provider_urgency));
-                buf_values.push(Value::Text(cvss_v4.recovery));
-                buf_values.push(Value::Text(cvss_v4.value_density));
-                buf_values.push(Value::Text(cvss_v4.vulnerability_response_effort));
+                // Keep the CVE and its mappings even when no primary score
+                // exists. The conversion defaults would describe a 10.0 vector.
+                if score_version == 0 {
+                    buf_values.extend(std::iter::repeat_n(Value::Null, VULN_COLS - 3));
+                } else {
+                    buf_values.extend(
+                        [
+                            cvss_v4.attack_vector,
+                            cvss_v4.attack_complexity,
+                            cvss_v4.attack_requirements,
+                            cvss_v4.privileges_required,
+                            cvss_v4.user_interaction,
+                            cvss_v4.vuln_confidentiality_impact,
+                            cvss_v4.vuln_integrity_impact,
+                            cvss_v4.vuln_availability_impact,
+                            cvss_v4.sub_confidentiality_impact,
+                            cvss_v4.sub_integrity_impact,
+                            cvss_v4.sub_availability_impact,
+                            cvss_v4.exploit_maturity,
+                            cvss_v4.confidentiality_requirement,
+                            cvss_v4.integrity_requirement,
+                            cvss_v4.availability_requirement,
+                            cvss_v4.modified_attack_vector,
+                            cvss_v4.modified_attack_complexity,
+                            cvss_v4.modified_attack_requirements,
+                            cvss_v4.modified_privileges_required,
+                            cvss_v4.modified_user_interaction,
+                            cvss_v4.modified_vuln_confidentiality_impact,
+                            cvss_v4.modified_vuln_integrity_impact,
+                            cvss_v4.modified_vuln_availability_impact,
+                            cvss_v4.modified_sub_confidentiality_impact,
+                            cvss_v4.modified_sub_integrity_impact,
+                            cvss_v4.modified_sub_availability_impact,
+                            cvss_v4.safety,
+                            cvss_v4.automatable,
+                            cvss_v4.provider_urgency,
+                            cvss_v4.recovery,
+                            cvss_v4.value_density,
+                            cvss_v4.vulnerability_response_effort,
+                        ]
+                        .map(Value::Text),
+                    );
+                }
                 buf_values.push(Value::Integer(i64::from(score_version)));
 
-                let mut children: Vec<(i32, bool)> = Vec::new();
-                let mut inserted: Vec<i32> = Vec::new();
+                // Different sources may list the same CWE in either order.
+                // A secondary mapping must never hide a primary one.
+                let mut children = std::collections::BTreeMap::new();
                 if let Some(weaknesses) = &cve.weaknesses {
                     for weakness in weaknesses {
-                        for description in weakness
-                            .description
-                            .iter()
-                            .filter(|d| d.lang == "en" && d.value.starts_with("CWE-"))
-                        {
-                            if let Ok(tmp_weakness) =
-                                description.value.trim_start_matches("CWE-").parse::<i32>()
-                                && !inserted.contains(&tmp_weakness)
+                        for description in &weakness.description {
+                            if description.lang == "en"
+                                && let Some(id) = description.value.strip_prefix("CWE-")
+                                && let Ok(id) = id.parse::<i32>()
                             {
-                                children.push((tmp_weakness, weakness.type_ == "Primary"));
-                                inserted.push(tmp_weakness);
+                                *children.entry(id).or_insert(false) |= weakness.type_ == "Primary";
                             }
                         }
                     }
                 }
-                pending.push(Pending { children });
+                pending.push(Pending {
+                    children: children.into_iter().collect(),
+                });
 
                 if pending.len() >= VULN_BATCH {
                     flush_vulns(
@@ -1261,6 +1270,14 @@ mod tests {
                     "vulnStatus": "Analyzed",
                     "descriptions": [{"lang": "en", "value": "fixture"}],
                     "metrics": {},
+                    "weaknesses": [
+                        {"source":"a","type":"Secondary","description":[
+                            {"lang":"en","value":"CWE-1"},{"lang":"en","value":"CWE-2"}]},
+                        {"source":"b","type":"Primary","description":[
+                            {"lang":"en","value":"CWE-1"},{"lang":"en","value":"CWE-3"}]},
+                        {"source":"c","type":"Secondary","description":[
+                            {"lang":"en","value":"CWE-3"}]}
+                    ],
                     "references": []
                 }
             }]
@@ -1271,11 +1288,30 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         crate::db::apply_schema(&conn).unwrap();
 
+        conn.execute_batch(
+            "INSERT INTO Weakness (id, name, abstraction) VALUES
+            (1, 'First', 'Base'), (2, 'Second', 'Base'), (3, 'Third', 'Base')",
+        )
+        .unwrap();
         nvd_parse_and_populate_database(&file, 2025, &conn).unwrap();
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM Vulnerability", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 1);
+        let mappings = conn
+            .prepare(
+                "SELECT WeaknessId, [Primary] FROM MapVulnerabilityWeakness ORDER BY WeaknessId",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, bool>(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(mappings, [(1, true), (2, false), (3, true)]);
+        let missing: bool = conn.query_row(
+            "SELECT scoreVersion = 0 AND attackVector IS NULL AND vulnIntegrityImpact IS NULL FROM Vulnerability", [], |r| r.get(0)
+        ).unwrap();
+        assert!(missing);
     }
 
     #[test]

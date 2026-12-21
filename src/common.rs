@@ -2,11 +2,11 @@
 // Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
 use clap::Parser;
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 use indicatif::{ProgressBar, ProgressStyle};
+use jiff::Timestamp;
 use reqwest::Client;
 use reqwest::Url;
 use sha2::{Digest, Sha256};
@@ -396,7 +396,7 @@ pub async fn download_file(
             final_url,
             sha256,
             size_bytes,
-            retrieved_at: Utc::now().to_rfc3339(),
+            retrieved_at: Timestamp::now().to_string(),
         });
     }
 }

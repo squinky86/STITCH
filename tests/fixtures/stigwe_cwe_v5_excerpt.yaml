@@ -1,4 +1,4 @@
-# Excerpt of squinky86/STIGWE at 4a52cc1596d2eeec7df9fd9943d63ef71da6ebe5.
+# Excerpt of squinky86/STIGWE at c5066409ef41e8567b4a6941a65532a89e8c0456.
 stig_to_cwe:
   SV-222389:
     cwe_ids:
@@ -86,7 +86,39 @@ stig_to_cwe:
       default: false
     - id: CWE-1462
       default: false
+  SV-222606:
+    cwe_ids:
+    - id: CWE-20
+      default: true
+    - id: CWE-1471
+      default: false
+    - id: CWE-1478
+      default: false
+  SV-222609:
+    cwe_ids:
+    - id: CWE-20
+      default: true
+    - id: CWE-1478
+      default: false
+  SV-222627:
+    cwe_ids:
+    - id: CWE-1188
+      default: true
+  SV-222645:
+    cwe_ids:
+    - id: CWE-353
+      default: true
+    - id: CWE-354
+      default: false
 cwe_to_stig:
+  CWE-20:
+    stig_ids:
+    - id: SV-222609
+      default: true
+  CWE-354:
+    stig_ids:
+    - id: SV-222509
+      default: true
   CWE-1461:
     stig_ids:
     - id: SV-222648
@@ -191,3 +223,9 @@ cwe_to_stig:
     stig_ids:
     - id: SV-222667
       default: true
+  CWE-1478:
+    stig_ids:
+    - id: SV-222606
+      default: true
+    - id: SV-222609
+      default: false

@@ -209,19 +209,21 @@ fn export_and_check(
         }
     }
 
-    // A full obsolete revision must not silently select a different revision.
-    let stale = Command::new(env!("CARGO_BIN_EXE_stitch-score"))
-        .args([
-            "--db",
-            db_path.to_str().unwrap(),
-            "--cklb",
-            "SV-222545r1043190_rule",
-        ])
-        .output()
-        .unwrap();
-    assert!(!stale.status.success());
-    assert!(stale.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&stale.stderr).contains("No database record found"));
+    // A stale revision or truncated identifier must not open other rules.
+    for invalid in [
+        "SV-222545r1043190_rule",
+        "SV-",
+        "SV-22254",
+        "SV-222545r1263",
+    ] {
+        let rejected = Command::new(env!("CARGO_BIN_EXE_stitch-score"))
+            .args(["--db", db_path.to_str().unwrap(), "--cklb", invalid])
+            .output()
+            .unwrap();
+        assert!(!rejected.status.success(), "{invalid}");
+        assert!(rejected.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("No database record found"));
+    }
 
     checklist
 }
@@ -231,7 +233,7 @@ fn asd_v6r5_cklb_preserves_benchmark_content() {
     let checklist = export_and_check(
         V6R5_EXCERPT,
         3,
-        " SV-222545 , sv-222434R1263534_RULE ",
+        " SV-222545 , SV-222545r1263524 , sv-222434R1263534_RULE ",
         &["V-222545", "V-222434"],
     );
     let viewer: Value = serde_json::from_str(VIEWER_EXCERPT).unwrap();

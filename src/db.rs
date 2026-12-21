@@ -4,7 +4,7 @@
 use crate::common::{DownloadMetadata, p};
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use jiff::Timestamp;
 use rusqlite::{Connection, OpenFlags, config::DbConfig, params};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
@@ -52,7 +52,7 @@ impl DatabaseBuild {
 
         conn.execute(
             "UPDATE BuildMetadata SET status = 'complete', completedAt = ?1 WHERE id = 1",
-            params![Utc::now().to_rfc3339()],
+            params![Timestamp::now().to_string()],
         )?;
         conn.execute_batch(
             "PRAGMA wal_checkpoint(TRUNCATE);
@@ -134,7 +134,7 @@ pub fn create_database(db_path: &str) -> Result<DatabaseBuild> {
         params![
             DATABASE_SCHEMA_VERSION,
             env!("CARGO_PKG_VERSION"),
-            Utc::now().to_rfc3339()
+            Timestamp::now().to_string()
         ],
     )?;
     p(format!("✓ ({db_path})").as_ref(), true);
@@ -527,11 +527,17 @@ pub fn display_database_summary(conn: &Connection) -> Result<()> {
 
     stmt = conn.prepare("SELECT COUNT(*) FROM Weakness WHERE category = TRUE")?;
     tmp_count = stmt.query_row([], |row| row.get(0))?;
-    p(format!("\tCategories: {tmp_count}").as_ref(), true);
+    p(format!("\tGroupings: {tmp_count}").as_ref(), true);
 
-    stmt = conn.prepare("SELECT COUNT(*) FROM Weakness WHERE view = FALSE AND category = FALSE")?;
-    tmp_count = stmt.query_row([], |row| row.get(0))?;
-    p(format!("\tRegular: {tmp_count}").as_ref(), true);
+    let (active, deprecated): (i64, i64) = conn.query_row(
+        "SELECT count(*) FILTER (WHERE name NOT LIKE 'DEPRECATED%'),
+                count(*) FILTER (WHERE name LIKE 'DEPRECATED%')
+         FROM Weakness WHERE view = FALSE AND category = FALSE",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    p(&format!("\tActive weaknesses: {active}"), true);
+    p(&format!("\tDeprecated weaknesses: {deprecated}"), true);
 
     // Count STIG Checks
     stmt = conn.prepare("SELECT COUNT(*) FROM MapSTIGCheckCCI")?;

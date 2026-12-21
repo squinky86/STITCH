@@ -31,20 +31,17 @@ cargo build --locked --release
 
 The default ASD benchmark is **Application Security and Development Version: 6
 Release: 5** (V6R5, benchmark date 30 Sep 2026), with STIGWE mappings pinned to
-the [CWE 5.0 / V6R5 update](https://github.com/squinky86/STIGWE/commit/4a52cc1596d2eeec7df9fd9943d63ef71da6ebe5).
+the [CWE 5.1 / V6R5 update](https://github.com/squinky86/STIGWE/commit/c5066409ef41e8567b4a6941a65532a89e8c0456).
 
-The builder reads MITRE's latest CWE catalog, including **CWE 5.0 / schema 8.0**.
-Schema 8 `Grouping` entries use the existing database `category` flag and are
-excluded from scoring, as are legacy categories, views, and deprecated entries.
-Parent/child scoring traversal follows only `ChildOf` relationships in View
-1000; relationships such as `Overlaps` are stored but do not establish ancestry.
-The [manual CWE overrides](#manual-cwe-overrides) repair the disconnected
-ancestry of CWE-378 and CWE-379 and allow CVE-derived impacts for missing scopes
-such as CWE-1464's.
+The builder reads [MITRE's latest CWE catalog](https://cwe.mitre.org/data/downloads.html).
+CWE 5.1 uses schema 8.0 and contains 957 active weaknesses. The builder imports
+the published relationships directly. Scoring follows only `ChildOf` links in
+View 1000 and excludes groupings, views, and deprecated entries.
 
-Rebuild existing databases to pick up CWE 5.0 and the updated STIGWE defaults.
-For example, `SV-222389` now maps to `CWE-1463` instead of the deprecated
-`CWE-613`. Updating the binaries alone does not refresh an existing database.
+**Rebuild the database** to pick up the new catalog, STIGWE defaults, and
+corrected primary CVE mappings. The mapping directions have separate defaults.
+For example, CWE-1478 maps to SV-222606, while that rule defaults to CWE-20.
+See the [CWE 5.1 score audit](doc/cwe-5.1-audit.md) for coverage and limitations.
 
 ```bash
 # Build database with default settings (writes to ./stitch.db)
@@ -84,7 +81,7 @@ the completion and source-provenance metadata.
 # Score by CWE
 ./target/release/stitch-score CWE-89
 
-# Score by STIG rule (full or prefix)
+# Score by STIG rule (full ID or unambiguous prefix)
 ./target/release/stitch-score SV-222387r960735_rule
 
 # Score every CWE in the database (CSV to stdout)
@@ -108,11 +105,18 @@ the completion and source-provenance metadata.
 CSV output uses standard quoting and prefixes cells that spreadsheet programs
 could otherwise interpret as formulas.
 
-CWE scoring counts each CVE identifier once across direct, descendant, and
-ancestor/cousin evidence. Both the five-CVE scoring minimum and the 50-CVE
-step cutoff use unique CVEs, and each CVE has equal weight in the estimated
-metrics. This behavior is in `stitch-score`; existing databases do not need a
-rebuild to benefit from it.
+CWE scoring counts each CVE once across direct and related evidence. A CVE
+needs a primary score and a primary mapping to a selected weakness. If sources
+list the same CVE–CWE pair as both primary and secondary, the primary mapping
+wins regardless of feed order. Both the five-CVE minimum and the 50-CVE step
+cutoff use unique CVEs. Use `--verbose` to see where the evidence came from
+and why an estimate may be zero. Missing STIG or CCI metadata leaves blank
+fields in the CSV.
+
+A direct CVE lookup reports an error if no primary CVSS score exists. If the
+CVE has a score but no CWE, the CSV contains the vector and score with blank
+mapping fields. When several mappings exist, a primary one takes priority,
+with the lowest CWE ID breaking ties.
 
 CKLB exports use the benchmark and rule metadata stored in the database. Rebuild
 existing databases with the updated `stitch` before exporting V6R5 checklists;
@@ -139,53 +143,6 @@ Release: 5** is stored in separate CKLB fields, as in STIG Viewer:
 
 `stig_name` retains the full official title, `Application Security and Development
 Security Technical Implementation Guide`.
-
-## Manual CWE overrides
-
-STITCH applies the following local corrections when importing CWE data. These
-are STITCH scoring decisions, not relationships or impact declarations supplied
-by MITRE. Rebuild the database with the updated builder to apply them; updating
-only `stitch-score` does not change an existing database.
-
-### CWE-378 and CWE-379: restore the scoring ancestry
-
-[CWE-378 — Creation of Temporary File With Insecure Permissions](https://cwe.mitre.org/data/definitions/378.html)
-and
-[CWE-379 — Creation of Temporary File in Directory with Insecure Permissions](https://cwe.mitre.org/data/definitions/379.html)
-still point to CWE-377 in CWE 5.0, although that release deprecated CWE-377 and
-removed its parent relationships. This disconnects both weaknesses from the
-ancestor CVEs used to estimate their scores. In the October 29, 2026 database,
-their direct CVE mappings are all secondary and therefore excluded by the
-scoring policy.
-
-STITCH adds `CWE-378 ChildOf CWE-668` and `CWE-379 ChildOf CWE-668` in View 1000,
-retaining their original relationships to CWE-377. CWE-668, "Exposure of
-Resource to Wrong Sphere," was their former grandparent and covers exposing
-a temporary file through insecure file permissions (CWE-378) or directory
-permissions (CWE-379). Both become children of CWE-668 under CWE-664.
-
-Each override applies independently, only when that weakness's sole View-1000
-`ChildOf` parent is the deprecated CWE-377, the weakness and CWE-668 are active,
-and View 1000 is present. An existing edge is not duplicated, and a different
-ancestry supplied by the source catalog takes precedence. The primary-CVE
-filter, five-CVE minimum, and each weakness's declared impact scopes remain
-in effect.
-
-### CWE-1464: preserve impacts when the catalog omits scopes
-
-[CWE-1464 — Improper Session Invalidation](https://cwe.mitre.org/data/definitions/1464.html)
-is a Base weakness whose CWE 5.0 entry declares no impact scopes. Treating that
-omission as no Confidentiality, Integrity, or Availability impact produced a
-false zero score.
-
-STITCH allows all three impact dimensions for any weakness with **no declared
-scopes**, then derives their values from the selected CVEs. This generalizes
-the earlier Class-only fallback to include CWE-1464; it does not assign a fixed
-score or force high impacts. Explicitly declared scopes retain their meaning,
-and categories/groupings and views do not receive this fallback. A weakness
-still needs enough qualifying CVEs to receive a vector.
-
-The implementation and regression tests are in `src/cwe.rs` and `tests/cwe5.rs`.
 
 ## Data integrity
 
@@ -232,7 +189,7 @@ WHERE r.target_id = 89 AND r.nature = 'ChildOf' AND r.view_id = 1000;
 - `sha2` - source integrity hashing
 - `futures-util` - common containers
 - `regex` - regular expression handling
-- `chrono` - access system clock
+- `jiff` - UTC timestamps and feed years
 - `flate2` - file decompression
 - `indicatif` - progress bars
 - `cvss` - CVSS 4.0 scoring
@@ -258,12 +215,13 @@ STITCH_ASD_V6R5_ZIP=../STIGWE/U_ASD_V6R5_STIG.zip \
 Set `STITCH_ASD_V6R5_CKLB=/path/to/empty.cklb` as well to compare the complete
 export with a STIG Viewer reference for that benchmark.
 
-CWE 5.0 tests include catalog and STIGWE excerpts, cover schema 7 compatibility,
-and exercise the new default mappings through database ingestion and scoring.
-To validate the complete CWE 5.0 catalog and STIGWE mappings against ASD V6R5:
+The offline CWE 5.1 tests cover published parents, impact scopes, directional
+STIGWE defaults and scoring. Run the full catalog test with the matching
+[CWE 5.1 archive](https://cwe.mitre.org/data/xml/cwec_v5.1.xml.zip), ASD
+benchmark, and pinned STIGWE mapping file.
 
 ```bash
-STITCH_CWE_V5_ZIP=/path/to/cwec_v5.0.xml.zip \
+STITCH_CWE_V5_ZIP=/path/to/cwec_v5.1.xml.zip \
 STITCH_ASD_V6R5_ZIP=../STIGWE/U_ASD_V6R5_STIG.zip \
 STITCH_STIGWE_YAML=../STIGWE/mappings/mappings.yaml \
   cargo test --locked --test cwe5 full_cwe_v5_and_stigwe_catalogs -- --ignored

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<Weakness_Catalog xmlns:xhtml="http://www.w3.org/1999/xhtml" Name="CWE" Version="5.0" Date="2026-10-28" xmlns="http://cwe.mitre.org/cwe-8">
-  <!--Excerpt of https://cwe.mitre.org/data/xml/cwec_v5.0.xml.zip. Retains scoring fields, descriptions, and one nested detection description; relationship targets are included with their descriptive fields only.-->
+<Weakness_Catalog xmlns:xhtml="http://www.w3.org/1999/xhtml" Name="CWE" Version="5.1" Date="2026-12-16" xmlns="http://cwe.mitre.org/cwe-8">
+  <!--Excerpt of https://cwe.mitre.org/data/xml/cwec_v5.1.xml.zip. Retains scoring fields, descriptions, and one nested detection description; some entries are abbreviated to identifiers and names.-->
   <Weaknesses>
     <Weakness ID="1004" Name="Sensitive Cookie Without 'HttpOnly' Flag" Abstraction="Variant" Structure="Simple" Status="Incomplete" Diagram="/data/images/CWE-1004-Diagram.png">
       <Description>The product uses a cookie to store sensitive information, but the cookie is not marked with the HttpOnly flag.</Description>
@@ -116,6 +116,13 @@
       <Related_Weaknesses>
         <Related_Weakness Nature="ChildOf" CWE_ID="1462" View_ID="1000" Ordinal="Primary" />
       </Related_Weaknesses>
+      <Common_Consequences>
+        <Consequence>
+          <Scope>Access Control</Scope>
+          <Impact>Gain Privileges or Assume Identity</Impact>
+          <Impact>Bypass Protection Mechanism</Impact>
+        </Consequence>
+      </Common_Consequences>
     </Weakness>
     <Weakness ID="1465" Name="Improper Session Invalidation after User Logout" Abstraction="Variant" Structure="Simple" Status="Incomplete">
       <Description>The product provides a logout functionality or otherwise attempts to end an active session for a user, but it does not properly invalidate the session upon logout.</Description>
@@ -312,6 +319,7 @@
 	  </Description>
       <Related_Weaknesses>
         <Related_Weakness Nature="ChildOf" CWE_ID="664" View_ID="1000" Ordinal="Primary" />
+        <Related_Weakness Nature="PeerOf" CWE_ID="1478" View_ID="1000" Ordinal="Primary" />
       </Related_Weaknesses>
       <Common_Consequences>
         <Consequence>
@@ -474,6 +482,72 @@
     <Weakness ID="404" Name="Improper Resource Shutdown or Release" Abstraction="Class" Structure="Simple" Status="Draft">
       <Description>The product does not release or incorrectly releases a resource before it is made available for re-use.</Description>
     </Weakness>
+    <Weakness ID="20" Name="Improper Input Validation" Abstraction="Class" Status="Stable" />
+    <Weakness ID="353" Name="Missing Support for Integrity Check" Abstraction="Base" Status="Draft" />
+    <Weakness ID="354" Name="Improper Validation of Integrity Check Value" Abstraction="Base" Status="Draft" />
+    <Weakness ID="377" Name="DEPRECATED: Insecure Temporary File" Abstraction="Class" Status="Deprecated" />
+    <Weakness ID="378" Name="Creation of Temporary File With Insecure Permissions" Abstraction="Base" Status="Draft">
+      <Related_Weaknesses>
+        <Related_Weakness Nature="ChildOf" CWE_ID="732" View_ID="1000" Ordinal="Primary" />
+      </Related_Weaknesses>
+      <Common_Consequences>
+        <Consequence>
+          <Scope>Confidentiality</Scope>
+          <Impact>Read Application Data</Impact>
+        </Consequence>
+        <Consequence>
+          <Scope>Authorization</Scope>
+          <Scope>Other</Scope>
+          <Impact>Other</Impact>
+        </Consequence>
+        <Consequence>
+          <Scope>Integrity</Scope>
+          <Scope>Other</Scope>
+          <Impact>Other</Impact>
+        </Consequence>
+      </Common_Consequences>
+    </Weakness>
+    <Weakness ID="379" Name="Creation of Temporary File in Directory with Insecure Permissions" Abstraction="Base" Status="Incomplete">
+      <Related_Weaknesses>
+        <Related_Weakness Nature="ChildOf" CWE_ID="668" View_ID="1000" Ordinal="Primary" />
+      </Related_Weaknesses>
+      <Common_Consequences>
+        <Consequence>
+          <Scope>Confidentiality</Scope>
+          <Impact>Read Application Data</Impact>
+        </Consequence>
+      </Common_Consequences>
+    </Weakness>
+    <Weakness ID="668" Name="Exposure of Resource to Wrong Sphere" Abstraction="Class" Status="Draft" />
+    <Weakness ID="843" Name="Access of Resource Using Incompatible Type" Abstraction="Base" Status="Incomplete" />
+    <Weakness ID="1188" Name="Initialization of a Resource with an Insecure Default" Abstraction="Base" Status="Incomplete" />
+    <Weakness ID="1287" Name="Improper Validation of Specified Type of Input" Abstraction="Base" Status="Incomplete" />
+    <Weakness ID="1478" Name="Persistence of Data with Incorrect Type" Abstraction="Base" Status="Incomplete">
+      <Related_Weaknesses>
+        <Related_Weakness Nature="ChildOf" CWE_ID="664" View_ID="1000" Ordinal="Primary" />
+        <Related_Weakness Nature="CanPrecede" CWE_ID="843" View_ID="1000" Ordinal="Primary" />
+        <Related_Weakness Nature="PeerOf" CWE_ID="1287" View_ID="1000" Ordinal="Primary" />
+      </Related_Weaknesses>
+      <Common_Consequences>
+        <Consequence>
+          <Scope>Availability</Scope>
+          <Impact>DoS: Crash, Exit, or Restart</Impact>
+          <Impact>DoS: Instability</Impact>
+        </Consequence>
+        <Consequence>
+          <Scope>Authentication</Scope>
+          <Scope>Access Control</Scope>
+          <Impact>Bypass Protection Mechanism</Impact>
+          <Impact>Gain Privileges or Assume Identity</Impact>
+        </Consequence>
+        <Consequence>
+          <Scope>Integrity</Scope>
+          <Impact>Unexpected State</Impact>
+          <Impact>Alter Execution Logic</Impact>
+          <Impact>Varies by Context</Impact>
+        </Consequence>
+      </Common_Consequences>
+    </Weakness>
   </Weaknesses>
   <Groupings>
     <Grouping ID="1451" Name="OpenSSF Secure Coding Guide for Python (2026) - 01 Introduction" Status="Stable">
@@ -490,5 +564,6 @@
     <View ID="1468" Name="Weaknesses Addressed by the OWASP Golang Secure Coding Practices Guide" Type="Explicit" Status="Incomplete">
       <Objective>CWE entries in this view (slice) are fully or partially eliminated by following the guidance presented in the OWASP Golang Secure Coding Practices Guide.</Objective>
     </View>
+    <View ID="1477" Name="Weaknesses in the 2026 CWE Top 25 Most Dangerous Software Weaknesses" Status="Draft" />
   </Views>
 </Weakness_Catalog>

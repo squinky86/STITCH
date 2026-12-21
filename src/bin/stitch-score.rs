@@ -5,14 +5,14 @@
 #![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 #![allow(clippy::too_many_lines)]
 
-use stitch::{db::open_database_read_only, nvd::CvssDataV40, stig::Stig, stig::StigCheck};
+use stitch::{db::open_database_read_only, stig::Stig, stig::StigCheck};
 
 use anyhow::{Context, Result};
-use chrono::{SecondsFormat, Utc};
 use clap::Parser;
 use cvss::v3::Vector as V3Vector;
 use cvss::v4::Vector;
-use rusqlite::{Connection, Row, params};
+use jiff::Timestamp;
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
@@ -29,31 +29,62 @@ const MINIMUM_CVES_TO_SCORE: usize = 5;
 /// within the current round. See `doc/scoring.md` §4.2.1.
 const MINIMUM_CVES_TO_COMPLETE_ROUND: usize = 50;
 
-/// One record per CVE across every scoring round. Deduplicate on insertion so
-/// both threshold checks and metric aggregation use the same unique evidence.
-#[derive(Default)]
-struct CvePool {
-    ids: HashSet<String>,
-    records: Vec<CvssDataV40>,
+/// The same CVE can be reached through several CWEs. Key by the unique
+/// NVD ID so thresholds and aggregation both count it once.
+type CvePool = HashMap<String, BaseMetrics>;
+
+/// Only the eleven base metrics are required. Optional CVSS columns may be NULL.
+const BASE_COLUMNS: &str = "attackVector, attackComplexity, attackRequirements,
+    privilegesRequired, userInteraction, vulnConfidentialityImpact,
+    vulnIntegrityImpact, vulnAvailabilityImpact, subConfidentialityImpact,
+    subIntegrityImpact, subAvailabilityImpact";
+
+struct BaseMetrics {
+    attack_vector: String,
+    attack_complexity: String,
+    attack_requirements: String,
+    privileges_required: String,
+    user_interaction: String,
+    vuln_confidentiality_impact: String,
+    vuln_integrity_impact: String,
+    vuln_availability_impact: String,
+    sub_confidentiality_impact: String,
+    sub_integrity_impact: String,
+    sub_availability_impact: String,
 }
 
-impl CvePool {
-    fn extend(&mut self, records: impl IntoIterator<Item = CvssDataV40>) {
-        for record in records {
-            // get_cve_data_by_weakness stores the database's unique NVDId in
-            // vector_string for evidence records; this is not a CVSS vector.
-            if self.ids.insert(record.vector_string.clone()) {
-                self.records.push(record);
-            }
-        }
+impl BaseMetrics {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            attack_vector: row.get(0)?,
+            attack_complexity: row.get(1)?,
+            attack_requirements: row.get(2)?,
+            privileges_required: row.get(3)?,
+            user_interaction: row.get(4)?,
+            vuln_confidentiality_impact: row.get(5)?,
+            vuln_integrity_impact: row.get(6)?,
+            vuln_availability_impact: row.get(7)?,
+            sub_confidentiality_impact: row.get(8)?,
+            sub_integrity_impact: row.get(9)?,
+            sub_availability_impact: row.get(10)?,
+        })
     }
 
-    fn len(&self) -> usize {
-        self.records.len()
-    }
-
-    fn iter(&self) -> std::slice::Iter<'_, CvssDataV40> {
-        self.records.iter()
+    fn vector(&self) -> Result<String> {
+        Ok(format!(
+            "CVSS:4.0/AV:{}/AC:{}/AT:{}/PR:{}/UI:{}/VC:{}/VI:{}/VA:{}/SC:{}/SI:{}/SA:{}",
+            map_metric(&self.attack_vector)?,
+            map_metric(&self.attack_complexity)?,
+            map_metric(&self.attack_requirements)?,
+            map_metric(&self.privileges_required)?,
+            map_metric(&self.user_interaction)?,
+            map_metric(&self.vuln_confidentiality_impact)?,
+            map_metric(&self.vuln_integrity_impact)?,
+            map_metric(&self.vuln_availability_impact)?,
+            map_metric(&self.sub_confidentiality_impact)?,
+            map_metric(&self.sub_integrity_impact)?,
+            map_metric(&self.sub_availability_impact)?,
+        ))
     }
 }
 
@@ -118,18 +149,22 @@ fn score_value(vector: &str) -> Result<f64> {
     }
 }
 
-fn write_score_record(details: &CWEDetails, vector: &str, score: f64) -> Result<()> {
-    write_csv_stdout(&[
-        details.id.to_string(),
-        details.name.clone(),
-        details.abstraction.clone(),
-        vector.to_string(),
-        details.disaid.clone(),
-        details.severity.clone(),
-        details.control.clone(),
-        details.cci.clone(),
-        format!("{score:.1}"),
-    ])
+fn write_score_record(details: Option<&CWEDetails>, vector: &str, score: f64) -> Result<()> {
+    // A scored CVE can lack any CWE assignment. Keep the usual nine columns
+    // without reporting a fabricated weakness, STIG rule or control.
+    let mut fields: [String; 9] = std::array::from_fn(|_| String::new());
+    if let Some(d) = details {
+        fields[0] = d.id.to_string();
+        fields[1].clone_from(&d.name);
+        fields[2].clone_from(&d.abstraction);
+        fields[4].clone_from(&d.disaid);
+        fields[5].clone_from(&d.severity);
+        fields[6].clone_from(&d.control);
+        fields[7].clone_from(&d.cci);
+    }
+    fields[3] = vector.to_string();
+    fields[8] = format!("{score:.1}");
+    write_csv_stdout(&fields)
 }
 
 fn valid_control_id(control: &str) -> bool {
@@ -248,7 +283,7 @@ fn get_controls_from_controls(controls: Vec<String>, db_path: &str) -> Result<()
     }
 
     let result = json!({
-        "timestamp": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        "timestamp": format!("{:.3}", Timestamp::now()),
         "controls": output_controls // This is now an array of controls, each with its own CCI list
     });
 
@@ -356,7 +391,7 @@ fn get_controls_from_ccis(ccis: &[u32], db_path: &str) -> Result<()> {
     }
 
     let result = json!({
-        "timestamp": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        "timestamp": format!("{:.3}", Timestamp::now()),
         "controls": output_controls // This is now an array of controls, each with its own CCI list
     });
 
@@ -493,12 +528,12 @@ fn map_metric(metric: &str) -> Result<&'static str> {
     }
 }
 
-/// A tool to calculate CVSS scores from a vector string or a CVE identifier.
+/// Score CVSS vectors and CVEs, estimate CWE and STIG scores, or export compliance data.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
-    /// The CVSS vector string (e.g., "CVSS:4.0/AV:N/AC:L...") or a CVE ID (e.g., "CVE-2021-44228")
+    /// A CVSS vector, CVE ID, CWE ID, SV ID, CWES for all active weaknesses, or an export list
     input: String,
 
     /// Path to the STITCH database file
@@ -645,9 +680,18 @@ fn export_stig_json(stig_ids: &str, db_path: &str) -> Result<()> {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
 
             let disa_id_lc = stigcheck.disa_id.to_ascii_lowercase();
-            let matching_id = ids.iter().find(|id| disa_id_lc.starts_with(id.as_str()));
-            let (status, finding_details) = if let Some(id) = matching_id {
-                matched_ids.insert(id.clone());
+            // Accept the stable SV ID, the revision, and the full rule ID.
+            // A truncated ID such as "SV-" must never open the whole benchmark.
+            let revision = disa_id_lc.strip_suffix("_rule").unwrap_or(&disa_id_lc);
+            let stable = revision.split_once('r').map_or(revision, |(id, _)| id);
+            let mut selected = false;
+            for id in &ids {
+                if id == stable || id == revision || id == &disa_id_lc {
+                    matched_ids.insert(id.clone());
+                    selected = true;
+                }
+            }
+            let (status, finding_details) = if selected {
                 (
                     "open".to_string(),
                     "|organization| identified findings against this check.".to_string(),
@@ -813,16 +857,16 @@ fn main() -> Result<()> {
         score_from_vector(&input, &args)?;
     } else if input.starts_with("CVE-") {
         score_from_cve(&input, &args.db, &args)?;
-    } else if input.starts_with("CWE-") {
-        score_from_cwe(&input, &args.db, &args)?;
-    } else if input.starts_with("CWES") {
+    } else if let Some(id) = input.strip_prefix("CWE-") {
+        let cwe = id.parse().context("Invalid CWE identifier")?;
+        let conn = open_database_read_only(&args.db)?;
+        score_from(&conn, &cwe_details(&conn, cwe, None)?, &args)?;
+    } else if input == "CWES" {
         score_cwes(&args.db, &args)?;
     } else if input.starts_with("SV-") {
         score_from_stig(&input, &args.db, &args)?;
     } else {
-        anyhow::bail!(
-            "Input must be a valid CVSS vector string (starting with 'CVSS:') or a CVE identifier (starting with 'CVE-') or a CWE (starting with 'CWE-')."
-        );
+        anyhow::bail!("Expected a CVSS vector, CVE ID, CWE ID, SV ID, or CWES");
     }
 
     Ok(())
@@ -858,371 +902,78 @@ fn score_from_vector(vector: &str, args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Looks up a CVE in the database, constructs a CVSS 4.0 vector, and calculates the score.
-#[allow(clippy::similar_names)]
+/// Score the CVE's own primary metrics, independent of any CWE estimate.
 fn score_from_cve(cve_id: &str, db_path: &str, args: &Args) -> Result<()> {
     let conn = open_database_read_only(db_path)?;
-
-    let mut stmt = conn.prepare(
-        "SELECT
-            id,
-			attackVector,
-			attackComplexity,
-			attackRequirements,
-			privilegesRequired,
-            userInteraction,
-			vulnConfidentialityImpact,
-			vulnIntegrityImpact,
-            vulnAvailabilityImpact,
-			subConfidentialityImpact,
-			subIntegrityImpact,
-            subAvailabilityImpact,
-			exploitMaturity,
-			confidentialityRequirement,
-			integrityRequirement,
-			availabilityRequirement,
-			modifiedAttackVector,
-			modifiedAttackComplexity,
-			modifiedAttackRequirements,
-			modifiedPrivilegesRequired,
-			modifiedUserInteraction,
-			modifiedVulnConfidentialityImpact,
-			modifiedVulnIntegrityImpact,
-			modifiedVulnAvailabilityImpact,
-			modifiedSubConfidentialityImpact,
-			modifiedSubIntegrityImpact,
-			modifiedSubAvailabilityImpact,
-			Safety,
-			Automatable,
-			providerUrgency,
-			Recovery,
-			valueDensity,
-			vulnerabilityResponseEffort,
-			scoreVersion
-        FROM Vulnerability
-        WHERE NVDId = ?1",
-    )?;
-
-    // Query the database for the CVE's metrics
-    let cve_data = stmt
-        .query_row(params![cve_id.to_uppercase()], |row| {
-            Ok((
-                row.get::<_, u32>(0)?,     // id
-                row.get::<_, String>(1)?,  // AV
-                row.get::<_, String>(2)?,  // AC
-                row.get::<_, String>(3)?,  // AT
-                row.get::<_, String>(4)?,  // PR
-                row.get::<_, String>(5)?,  // UI
-                row.get::<_, String>(6)?,  // VC
-                row.get::<_, String>(7)?,  // VI
-                row.get::<_, String>(8)?,  // VA
-                row.get::<_, String>(9)?,  // SC
-                row.get::<_, String>(10)?, // SI
-                row.get::<_, String>(11)?, // SA
-                row.get::<_, String>(12)?, // E
-                row.get::<_, String>(13)?, // CR
-                row.get::<_, String>(14)?, // IR
-                row.get::<_, String>(15)?, // AR
-                row.get::<_, String>(16)?, // MAV
-                row.get::<_, String>(17)?, // MAC
-                row.get::<_, String>(18)?, // MAT
-                row.get::<_, String>(19)?, // MPR
-                row.get::<_, String>(20)?, // MUI
-                row.get::<_, String>(21)?, // MVC
-                row.get::<_, String>(22)?, // MVI
-                row.get::<_, String>(23)?, // MVA
-                row.get::<_, String>(24)?, // MSC
-                row.get::<_, String>(25)?, // MSI
-                row.get::<_, String>(26)?, // MSA
-                row.get::<_, String>(27)?, // S
-                row.get::<_, String>(28)?, // AU
-                row.get::<_, String>(29)?, // U
-                row.get::<_, String>(30)?, // R
-                row.get::<_, String>(31)?, // V
-                row.get::<_, String>(32)?, // RE
-                row.get::<_, u32>(33)?,    // score version
-            ))
-        })
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {BASE_COLUMNS}, id, scoreVersion FROM Vulnerability WHERE NVDId = ?1"
+    ))?;
+    let mut rows = stmt.query([cve_id])?;
+    let row = rows
+        .next()?
         .with_context(|| format!("Could not find CVE '{cve_id}' in the database."))?;
-
-    // Map the database's full metric names to their CVSS 4.0 single-letter abbreviations
-    let vector_string = format!(
-        "CVSS:4.0/AV:{}/AC:{}/AT:{}/PR:{}/UI:{}/VC:{}/VI:{}/VA:{}/SC:{}/SI:{}/SA:{}", // /CR:{}/IR:{}/AR:{}/MAV:{}/MAC:{}/MAT:{}/MPR:{}/MUI:{}/MVC:{}/MVI:{}/MVA:{}/MSC:{}/MSI:{}/MSA:{}/S:{}/AU:{}/U:{}/R:{}/V:{}/RE:{}",
-        map_metric(&cve_data.1)?,
-        map_metric(&cve_data.2)?,
-        map_metric(&cve_data.3)?,
-        map_metric(&cve_data.4)?,
-        map_metric(&cve_data.5)?,
-        map_metric(&cve_data.6)?,
-        map_metric(&cve_data.7)?,
-        map_metric(&cve_data.8)?,
-        map_metric(&cve_data.9)?,
-        map_metric(&cve_data.10)?,
-        map_metric(&cve_data.11)?,
-        /*map_metric(&cve_data.12)?,
-        map_metric(&cve_data.13)?,
-        map_metric(&cve_data.14)?,
-        map_metric(&cve_data.15)?,
-        map_metric(&cve_data.16)?,
-        map_metric(&cve_data.17)?,
-        map_metric(&cve_data.18)?,
-        map_metric(&cve_data.19)?,
-        map_metric(&cve_data.20)?,
-        map_metric(&cve_data.21)?,
-        map_metric(&cve_data.22)?,
-        map_metric(&cve_data.23)?,
-        map_metric(&cve_data.24)?,
-        map_metric(&cve_data.25)?,
-        map_metric(&cve_data.26)?,
-        map_metric(&cve_data.27)?,
-        map_metric(&cve_data.28)?,
-        map_metric(&cve_data.29)?,
-        map_metric(&cve_data.30)?,
-        map_metric(&cve_data.31)?,
-        map_metric(&cve_data.32)?*/
-    );
-
+    let id: u32 = row.get("id")?;
+    let version: u32 = row.get("scoreVersion")?;
+    if version == 0 {
+        anyhow::bail!("{cve_id} has no primary CVSS score in the database");
+    }
+    let vector = BaseMetrics::from_row(row)?.vector()?;
     if args.verbose {
         println!(
-            "Found CVE: {} using CVSS Version {}. Constructing CVSS 4.0 vector from database: {}.",
-            cve_id, cve_data.33, vector_string
+            "Found CVE: {cve_id} using CVSS Version {version}. Constructing CVSS 4.0 vector from database: {vector}."
         );
+        return score_from_vector(&vector, args);
     }
 
-    let cwe_data: Vec<CWEDetails> = {
-        let mut stmt_cwe = conn.prepare(
-            "SELECT
-				Weakness.id,
-                Weakness.name,
-                abstraction,
-                category,
-                view,
-                confidentiality,
-                integrity,
-                availability,
-                DISAId,
-                Severity,
-                number,
-                RMFCCI.id
-            FROM Weakness JOIN STIGCheck ON STIGCheck.id = Weakness.STIGCheckId
-            JOIN MapSTIGCheckCCI ON STIGCheck.id = MapSTIGCheckCCI.STIGCheckId
-            JOIN RMFCCI ON MapSTIGCheckCCI.CCIId = RMFCCI.id
-            JOIN RMFControl ON RMFCCI.RMFControlId = RMFControl.id
-            WHERE Weakness.id IN (SELECT WeaknessId FROM MapVulnerabilityWeakness WHERE VulnerabilityId = ?1 ORDER BY `Primary` DESC)",
-        )?;
-
-        let cwe_data_elements = stmt_cwe.query_map(params![cve_data.0], |row| {
-            let id = row.get::<_, u32>(0);
-            let name = row.get::<_, Option<String>>(1);
-            let abstraction = row.get::<_, Option<String>>(2);
-            let category = row.get::<_, bool>(3);
-            let view = row.get::<_, bool>(4);
-            let confidentiality = row.get::<_, bool>(5);
-            let integrity = row.get::<_, bool>(6);
-            let availability = row.get::<_, bool>(7);
-            let disaid = row.get::<_, Option<String>>(8);
-            let severity = row.get::<_, Option<String>>(9);
-            let control = row.get::<_, Option<String>>(10);
-            let cci = row.get::<_, u32>(11);
-            Ok(CWEDetails {
-                id: id?,
-                name: name?.unwrap_or_default(),
-                abstraction: abstraction?.unwrap_or_default(),
-                category: category?,
-                view: view?,
-                confidentiality: confidentiality?,
-                integrity: integrity?,
-                availability: availability?,
-                disaid: disaid?.unwrap_or_default(),
-                severity: severity?.unwrap_or_default(),
-                control: control?.unwrap_or_default(),
-                cci: format!("CCI-{}", cci?),
-            })
-        })?;
-
-        cwe_data_elements.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-
-    let details: CWEDetails = if cwe_data.is_empty() {
-        CWEDetails {
-            id: 710,
-            name: "Improper Adherence to Coding Standards".to_string(),
-            abstraction: "Pillar".to_string(),
-            category: false,
-            view: false,
-            confidentiality: false,
-            integrity: false,
-            availability: false,
-            disaid: "SV-222653r961863_rule".to_string(),
-            severity: "low".to_string(),
-            control: "SA-15".to_string(),
-            cci: "CCI-3233".to_string(),
-        }
-    } else {
-        cwe_data.first().unwrap().clone()
-    };
-
-    if args.verbose {
-        score_from_vector(&vector_string, args)?;
-    } else {
-        write_score_record(&details, &vector_string, score_value(&vector_string)?)?;
-    }
-
-    Ok(())
+    // ORDER BY in an IN subquery does not determine which CWE appears first.
+    let cwe_id = conn
+        .query_row(
+            "SELECT WeaknessId FROM MapVulnerabilityWeakness
+         WHERE VulnerabilityId = ?1 ORDER BY [Primary] DESC, WeaknessId LIMIT 1",
+            [id],
+            |row| row.get::<_, u32>(0),
+        )
+        .optional()?;
+    let details = cwe_id
+        .map(|cwe| cwe_details(&conn, cwe, None))
+        .transpose()?;
+    write_score_record(details.as_ref(), &vector, score_value(&vector)?)
 }
 
 fn score_cwes(db_path: &str, args: &Args) -> Result<()> {
     let conn = open_database_read_only(db_path)?;
 
-    let mut stmt = conn.prepare(
-        "SELECT
-			id,
-			name,
-            category,
-			view
-        FROM Weakness",
-    )?;
-
-    let cwes = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, u32>(0)?,    //id
-                row.get::<_, String>(1)?, //name
-                row.get::<_, bool>(2)?,   //category
-                row.get::<_, bool>(3)?,   //view
-            ))
-        })
-        .with_context(|| "Could not get CWEs from the database.".to_string())?;
-
+    let mut stmt = conn.prepare("SELECT id FROM Weakness ORDER BY id")?;
+    let cwes = stmt.query_map([], |row| row.get::<_, u32>(0))?;
     if !args.verbose {
         write_score_header()?;
     }
-
-    for cwe in cwes {
-        let cwe = cwe?;
-        let cwe_id = format!("CWE-{}", cwe.0);
+    for id in cwes {
+        let details = cwe_details(&conn, id?, None)?;
         if args.verbose {
-            println!("\n=== Scoring {} {} ===", cwe_id, cwe.1);
+            println!("\n=== Scoring CWE-{} {} ===", details.id, details.name);
         }
-        if cwe.2 {
-            if args.verbose {
-                println!("Groupings/categories cannot be scored.");
-            }
-            continue;
-        }
-
-        if cwe.3 {
-            if args.verbose {
-                println!("Views cannot be scored.");
-            }
-            continue;
-        }
-
-        if cwe.1.starts_with("DEPRECATED") {
-            if args.verbose {
-                println!("Deprecated CWEs cannot be scored.");
-            }
-            continue;
-        }
-
-        score_from_cwe(&cwe_id, db_path, args)?;
+        score_from(&conn, &details, args)?;
     }
-
     Ok(())
 }
 
-/// Fetches CVSS information for vulnerabilities given a weakness ID and score version.
+/// Fetch base metrics for primary mappings at the requested CVSS version.
 fn get_cve_data_by_weakness(
     conn: &Connection,
     score_version: u32,
     weakness_id: u32,
-) -> Result<Vec<CvssDataV40>> {
-    let mut stmt = conn.prepare(
-        "SELECT
-        attackVector,
-        attackComplexity,
-        attackRequirements,
-        privilegesRequired,
-        userInteraction,
-        vulnConfidentialityImpact,
-        vulnIntegrityImpact,
-        vulnAvailabilityImpact,
-        subConfidentialityImpact,
-        subIntegrityImpact,
-        subAvailabilityImpact,
-        exploitMaturity,
-        confidentialityRequirement,
-        integrityRequirement,
-        availabilityRequirement,
-        modifiedAttackVector,
-        modifiedAttackComplexity,
-        modifiedAttackRequirements,
-        modifiedPrivilegesRequired,
-        modifiedUserInteraction,
-        modifiedVulnConfidentialityImpact,
-        modifiedVulnIntegrityImpact,
-        modifiedVulnAvailabilityImpact,
-        modifiedSubConfidentialityImpact,
-        modifiedSubIntegrityImpact,
-        modifiedSubAvailabilityImpact,
-        safety,
-        automatable,
-        providerUrgency,
-        recovery,
-        valueDensity,
-        vulnerabilityResponseEffort,
-		NVDId
-    FROM Vulnerability 
-    WHERE id IN (SELECT VulnerabilityId FROM MapVulnerabilityWeakness WHERE WeaknessId = ?2 AND `Primary` = 1)
-		AND scoreVersion = ?1",
-    )?;
-
-    let cve_iter = stmt.query_map(params![score_version, weakness_id], |row| {
-        Ok(CvssDataV40 {
-            attack_vector: row.get(0)?,
-            attack_complexity: row.get(1)?,
-            attack_requirements: row.get(2)?,
-            privileges_required: row.get(3)?,
-            user_interaction: row.get(4)?,
-            vuln_confidentiality_impact: row.get(5)?,
-            vuln_integrity_impact: row.get(6)?,
-            vuln_availability_impact: row.get(7)?,
-            sub_confidentiality_impact: row.get(8)?,
-            sub_integrity_impact: row.get(9)?,
-            sub_availability_impact: row.get(10)?,
-            exploit_maturity: row.get(11)?,
-            confidentiality_requirement: row.get(12)?,
-            integrity_requirement: row.get(13)?,
-            availability_requirement: row.get(14)?,
-            modified_attack_vector: row.get(15)?,
-            modified_attack_complexity: row.get(16)?,
-            modified_attack_requirements: row.get(17)?,
-            modified_privileges_required: row.get(18)?,
-            modified_user_interaction: row.get(19)?,
-            modified_vuln_confidentiality_impact: row.get(20)?,
-            modified_vuln_integrity_impact: row.get(21)?,
-            modified_vuln_availability_impact: row.get(22)?,
-            modified_sub_confidentiality_impact: row.get(23)?,
-            modified_sub_integrity_impact: row.get(24)?,
-            modified_sub_availability_impact: row.get(25)?,
-            safety: row.get(26)?,
-            automatable: row.get(27)?,
-            provider_urgency: row.get(28)?,
-            recovery: row.get(29)?,
-            value_density: row.get(30)?,
-            vulnerability_response_effort: row.get(31)?,
-            // --- Hardcoded values from your original example ---
-            version: format!("{score_version}.0"),
-            base_score: 0.0,
-            base_severity: String::new(),
-            vector_string: row.get(32)?,
-        })
+) -> Result<Vec<(String, BaseMetrics)>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {BASE_COLUMNS}, NVDId FROM Vulnerability
+         WHERE id IN (SELECT VulnerabilityId FROM MapVulnerabilityWeakness
+                      WHERE WeaknessId = ?2 AND [Primary] = 1)
+           AND scoreVersion = ?1"
+    ))?;
+    let rows = stmt.query_map(params![score_version, weakness_id], |row| {
+        Ok((row.get("NVDId")?, BaseMetrics::from_row(row)?))
     })?;
-
-    // Collect the results into a Vec.
-    let results = cve_iter.collect::<Result<Vec<CvssDataV40>, rusqlite::Error>>()?;
-
-    Ok(results)
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 /// Fetches child CWEs given a weakness ID in a given View.
@@ -1272,155 +1023,81 @@ struct CWEDetails {
     cci: String,
 }
 
-/// Looks up a CVE in the database, constructs a CVSS 4.0 vector, and calculates the score.
+/// Look up one weakness and optional compliance metadata. STIG and CWE
+/// defaults are directional, so an explicit rule takes precedence here.
+fn cwe_details(conn: &Connection, cwe_id: u32, rule_id: Option<u32>) -> Result<CWEDetails> {
+    conn.query_row(
+        "SELECT w.id, w.name, w.abstraction, w.category, w.view,
+                w.confidentiality, w.integrity, w.availability,
+                coalesce(s.DISAId, ''), coalesce(s.Severity, ''),
+                coalesce(group_concat(DISTINCT r.number ORDER BY c.id), ''),
+                coalesce('CCI-' || group_concat(c.id ORDER BY c.id), '')
+         FROM Weakness w
+         LEFT JOIN STIGCheck s ON s.id = coalesce(?2, w.STIGCheckId)
+         LEFT JOIN MapSTIGCheckCCI m ON s.id = m.STIGCheckId
+         LEFT JOIN RMFCCI c ON m.CCIId = c.id
+         LEFT JOIN RMFControl r ON c.RMFControlId = r.id
+         WHERE w.id = ?1 GROUP BY w.id",
+        params![cwe_id, rule_id],
+        |row| {
+            Ok(CWEDetails {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                abstraction: row.get(2)?,
+                category: row.get(3)?,
+                view: row.get(4)?,
+                confidentiality: row.get(5)?,
+                integrity: row.get(6)?,
+                availability: row.get(7)?,
+                disaid: row.get(8)?,
+                severity: row.get(9)?,
+                control: row.get(10)?,
+                cci: row.get(11)?,
+            })
+        },
+    )
+    .with_context(|| format!("Could not find CWE-{cwe_id} in the database"))
+}
+
 fn score_from_stig(stig_id: &str, db_path: &str, args: &Args) -> Result<()> {
     let conn = open_database_read_only(db_path)?;
-
-    // Use case-insensitive LIKE with the prefix escaped, so a literal `_` in
-    // the rule ID is matched as `_` not as a single-char wildcard, and the
-    // user can type the ID in either case.
-    let stig_id_pattern = stitch::common::escape_like(stig_id);
-
-    let stig_data: Vec<CWEDetails> = {
-        let mut stmt_stig = conn.prepare(
-            "SELECT
-			Weakness.id,
-			Weakness.name,
-			abstraction,
-            category,
-			view,
-			confidentiality,
-			integrity,
-			availability,
-			DISAId,
-			Severity,
-			number,
-			RMFCCI.id
-        FROM STIGCheck JOIN Weakness ON Weakness.id = STIGCheck.CWEId
-		JOIN MapSTIGCheckCCI ON STIGCheck.id = MapSTIGCheckCCI.STIGCheckId
-		JOIN RMFCCI ON MapSTIGCheckCCI.CCIId = RMFCCI.id
-		JOIN RMFControl ON RMFCCI.RMFControlId = RMFControl.id
-        WHERE STIGCheck.DISAId LIKE (?1 || '%') ESCAPE '\\' COLLATE NOCASE",
-        )?;
-
-        let stig_data_elements = stmt_stig.query_map(params![stig_id_pattern], |row| {
-            Ok(CWEDetails {
-                id: row.get::<_, u32>(0)?,                                         //id
-                name: row.get::<_, Option<String>>(1)?.unwrap_or_default(),        //name
-                abstraction: row.get::<_, Option<String>>(2)?.unwrap_or_default(), //abstraction
-                category: row.get::<_, bool>(3)?,                                  //category
-                view: row.get::<_, bool>(4)?,                                      //view
-                confidentiality: row.get::<_, bool>(5)?,                           //confidentiality
-                integrity: row.get::<_, bool>(6)?,                                 //integrity
-                availability: row.get::<_, bool>(7)?,                              //availability
-                disaid: row.get::<_, Option<String>>(8)?.unwrap_or_default(),      //DISAId
-                severity: row.get::<_, Option<String>>(9)?.unwrap_or_default(),    //severity
-                control: row.get::<_, Option<String>>(10)?.unwrap_or_default(),    //RMF Control
-                cci: row.get::<_, u32>(11)?.to_string(),                           //CCI
-            })
-        })?;
-
-        let stig_data_result: rusqlite::Result<Vec<CWEDetails>> = stig_data_elements.collect();
-
-        stig_data_result.with_context(|| "No records found in the database.")?
-    }; // `stmt_cwe` and `cwe_data_elements` are dropped here, releasing the borrow on `conn`.
-
-    score_from(&conn, stig_data, args)
+    let mut stmt = conn.prepare(
+        "SELECT id, CWEId FROM STIGCheck
+         WHERE DISAId LIKE (?1 || '%') ESCAPE '\\' COLLATE NOCASE LIMIT 2",
+    )?;
+    let mut rows = stmt.query([stitch::common::escape_like(stig_id)])?;
+    let row = rows
+        .next()?
+        .context("No matching STIG rule was found in the database")?;
+    let rule_id = row.get(0)?;
+    let cwe_id: Option<u32> = row.get(1)?;
+    if rows.next()?.is_some() {
+        anyhow::bail!("Ambiguous STIG rule prefix '{stig_id}' matches multiple rules");
+    }
+    let cwe_id = cwe_id.context("No matching CWE/STIG mapping was found in the database")?;
+    score_from(&conn, &cwe_details(&conn, cwe_id, Some(rule_id))?, args)
 }
 
-/// Looks up a CVE in the database, constructs a CVSS 4.0 vector, and calculates the score.
-fn score_from_cwe(cwe_id: &str, db_path: &str, args: &Args) -> Result<()> {
-    let conn = open_database_read_only(db_path)?;
-
-    let cwe_num_id: u32 = cwe_id.to_uppercase().trim_start_matches("CWE-").parse()?;
-
-    let cwe_data: Vec<CWEDetails> = {
-        let mut stmt_cwe = conn.prepare(
-            "SELECT
-				Weakness.id,
-                Weakness.name,
-                abstraction,
-                category,
-                view,
-                confidentiality,
-                integrity,
-                availability,
-                DISAId,
-                Severity,
-                number,
-                RMFCCI.id
-            FROM Weakness JOIN STIGCheck ON STIGCheck.id = Weakness.STIGCheckId
-            JOIN MapSTIGCheckCCI ON STIGCheck.id = MapSTIGCheckCCI.STIGCheckId
-            JOIN RMFCCI ON MapSTIGCheckCCI.CCIId = RMFCCI.id
-            JOIN RMFControl ON RMFCCI.RMFControlId = RMFControl.id
-            WHERE Weakness.id = ?1",
-        )?;
-
-        let cwe_data_elements = stmt_cwe.query_map(params![cwe_num_id], |row| {
-            Ok(CWEDetails {
-                id: row.get::<_, u32>(0)?,                                         //id
-                name: row.get::<_, Option<String>>(1)?.unwrap_or_default(),        //name
-                abstraction: row.get::<_, Option<String>>(2)?.unwrap_or_default(), //abstraction
-                category: row.get::<_, bool>(3)?,                                  //category
-                view: row.get::<_, bool>(4)?,                                      //view
-                confidentiality: row.get::<_, bool>(5)?,                           //confidentiality
-                integrity: row.get::<_, bool>(6)?,                                 //integrity
-                availability: row.get::<_, bool>(7)?,                              //availability
-                disaid: row.get::<_, Option<String>>(8)?.unwrap_or_default(),      //DISAId
-                severity: row.get::<_, Option<String>>(9)?.unwrap_or_default(),    //severity
-                control: row.get::<_, Option<String>>(10)?.unwrap_or_default(),    //RMF Control
-                cci: row.get::<_, u32>(11)?.to_string(),                           //CCI
-            })
-        })?;
-
-        let cwe_data_result: rusqlite::Result<Vec<CWEDetails>> = cwe_data_elements.collect();
-
-        cwe_data_result.with_context(|| "No records found in the database.")?
-    }; // `stmt_cwe` and `cwe_data_elements` are dropped here, releasing the borrow on `conn`.
-
-    score_from(&conn, cwe_data, args)
-}
-
-/// Looks up a CVE in the database, constructs a CVSS 4.0 vector, and calculates the score.
-fn score_from(conn: &Connection, mut cwe_data: Vec<CWEDetails>, args: &Args) -> Result<()> {
-    if cwe_data.is_empty() {
-        anyhow::bail!("No matching CWE/STIG mapping was found in the database");
-    }
-
-    let (cwe_data_flatened, rest_of_data) = cwe_data
-        .split_first_mut()
-        .context("CWE result unexpectedly became empty")?;
-
-    cwe_data_flatened.cci.insert_str(0, "CCI-");
-
-    for element in rest_of_data.iter_mut() {
-        if !cwe_data_flatened.control.contains(&element.control) {
-            cwe_data_flatened.control.push(',');
-            cwe_data_flatened.control.push_str(&element.control);
-        }
-        cwe_data_flatened.cci.push(',');
-        cwe_data_flatened.cci.push_str(&element.cci);
-    }
-
+fn score_from(conn: &Connection, details: &CWEDetails, args: &Args) -> Result<()> {
     if args.verbose {
-        println!("Found CWE: CWE-{}", cwe_data_flatened.id);
+        println!("Found CWE: CWE-{}", details.id);
     }
 
-    if cwe_data_flatened.category {
+    if details.category {
         if args.verbose {
-            println!("Groupings/categories cannot be scored.");
+            println!("Groupings cannot be scored.");
         }
         return Ok(());
     }
 
-    if cwe_data_flatened.view {
+    if details.view {
         if args.verbose {
             println!("Views cannot be scored.");
         }
         return Ok(());
     }
 
-    if cwe_data_flatened.name.starts_with("DEPRECATED") {
+    if details.name.starts_with("DEPRECATED") {
         if args.verbose {
             println!("Deprecated CWEs cannot be scored.");
         }
@@ -1436,7 +1113,7 @@ fn score_from(conn: &Connection, mut cwe_data: Vec<CWEDetails>, args: &Args) -> 
     // Find direct instances of this CWE in the Vulnerability table
 
     let mut cves = CvePool::default();
-    cves.extend(get_cve_data_by_weakness(conn, 4, cwe_data_flatened.id)?);
+    cves.extend(get_cve_data_by_weakness(conn, 4, details.id)?);
 
     if args.verbose {
         println!("1.1: Found {} CVSS 4.0 CVEs.", cves.len());
@@ -1444,7 +1121,7 @@ fn score_from(conn: &Connection, mut cwe_data: Vec<CWEDetails>, args: &Args) -> 
 
     // ROUND 1.2: Conversion of direct CVSS 3.0 and 3.1 scores
     if cves.len() < MINIMUM_CVES_TO_COMPLETE_ROUND {
-        let tmp_cves: Vec<CvssDataV40> = get_cve_data_by_weakness(conn, 3, cwe_data_flatened.id)?;
+        let tmp_cves = get_cve_data_by_weakness(conn, 3, details.id)?;
 
         if args.verbose {
             println!("1.2: Found {} CVSS 3 and 3.1 CVEs.", tmp_cves.len());
@@ -1454,16 +1131,18 @@ fn score_from(conn: &Connection, mut cwe_data: Vec<CWEDetails>, args: &Args) -> 
 
     // ROUND 1.3: Conversion of direct CVSS 2.0 scores
     if cves.len() < MINIMUM_CVES_TO_COMPLETE_ROUND {
-        let tmp_cves: Vec<CvssDataV40> = get_cve_data_by_weakness(conn, 2, cwe_data_flatened.id)?;
+        let tmp_cves = get_cve_data_by_weakness(conn, 2, details.id)?;
         if args.verbose {
             println!("1.3: Found {} CVSS 2.0 CVEs.", tmp_cves.len());
         }
         cves.extend(tmp_cves);
     }
 
+    let direct_count = cves.len();
+
     // Round 1 already consumed the starting CWE. Do not revisit it through a
     // cycle or as its own sibling when traversing the ancestor generations.
-    let mut processed_cwes = HashSet::from([cwe_data_flatened.id]);
+    let mut processed_cwes = HashSet::from([details.id]);
 
     // ROUND 2: Progeny CWEs of View 1000
     // Iterate one generation at a time until there are enough CVEs to score.
@@ -1471,7 +1150,7 @@ fn score_from(conn: &Connection, mut cwe_data: Vec<CWEDetails>, args: &Args) -> 
         if args.verbose {
             println!("Starting Round 2 Scoring.");
         }
-        let mut next_generation_cwes: Vec<u32> = get_child_cwes(conn, cwe_data_flatened.id, 1000)?;
+        let mut next_generation_cwes: Vec<u32> = get_child_cwes(conn, details.id, 1000)?;
         next_generation_cwes.sort_unstable();
         next_generation_cwes.dedup();
         next_generation_cwes.retain(|x| !processed_cwes.contains(x));
@@ -1479,9 +1158,12 @@ fn score_from(conn: &Connection, mut cwe_data: Vec<CWEDetails>, args: &Args) -> 
         while !next_generation_cwes.is_empty() {
             // ROUND 2.1: Child CWEs of View 1000 CVSS 4.0 scores
             for child in &next_generation_cwes {
-                let tmp_cves: Vec<CvssDataV40> = get_cve_data_by_weakness(conn, 4, *child)?;
+                let tmp_cves = get_cve_data_by_weakness(conn, 4, *child)?;
                 if args.verbose {
-                    println!("2.1: Found {} CVSS 4.0 CVEs.", tmp_cves.len());
+                    println!(
+                        "2.1: Found {} CVSS 4.0 CVEs. Source CWE-{child}",
+                        tmp_cves.len()
+                    );
                 }
                 cves.extend(tmp_cves);
             }
@@ -1489,9 +1171,12 @@ fn score_from(conn: &Connection, mut cwe_data: Vec<CWEDetails>, args: &Args) -> 
             if cves.len() < MINIMUM_CVES_TO_COMPLETE_ROUND {
                 // ROUND 2.2: Child CWEs of View 1000 CVSS 3.1 and 3.0 scores
                 for child in &next_generation_cwes {
-                    let tmp_cves: Vec<CvssDataV40> = get_cve_data_by_weakness(conn, 3, *child)?;
+                    let tmp_cves = get_cve_data_by_weakness(conn, 3, *child)?;
                     if args.verbose {
-                        println!("2.2: Found {} CVSS 3.0 and 3.1 CVEs.", tmp_cves.len());
+                        println!(
+                            "2.2: Found {} CVSS 3.0 and 3.1 CVEs. Source CWE-{child}",
+                            tmp_cves.len()
+                        );
                     }
                     cves.extend(tmp_cves);
                 }
@@ -1500,9 +1185,12 @@ fn score_from(conn: &Connection, mut cwe_data: Vec<CWEDetails>, args: &Args) -> 
             if cves.len() < MINIMUM_CVES_TO_COMPLETE_ROUND {
                 // ROUND 2.3: Child CWEs of View 1000 CVSS 2 scores
                 for child in &next_generation_cwes {
-                    let tmp_cves: Vec<CvssDataV40> = get_cve_data_by_weakness(conn, 2, *child)?;
+                    let tmp_cves = get_cve_data_by_weakness(conn, 2, *child)?;
                     if args.verbose {
-                        println!("2.3: Found {} CVSS 2 CVEs.", tmp_cves.len());
+                        println!(
+                            "2.3: Found {} CVSS 2 CVEs. Source CWE-{child}",
+                            tmp_cves.len()
+                        );
                     }
                     cves.extend(tmp_cves);
                 }
@@ -1535,7 +1223,7 @@ fn score_from(conn: &Connection, mut cwe_data: Vec<CWEDetails>, args: &Args) -> 
         if args.verbose {
             println!("Starting Round 3 Scoring.");
         }
-        let mut prev_generation_cwes: Vec<u32> = get_parent_cwes(conn, cwe_data_flatened.id, 1000)?;
+        let mut prev_generation_cwes: Vec<u32> = get_parent_cwes(conn, details.id, 1000)?;
         prev_generation_cwes.sort_unstable();
         prev_generation_cwes.dedup();
         prev_generation_cwes.retain(|x| !processed_cwes.contains(x));
@@ -1543,9 +1231,12 @@ fn score_from(conn: &Connection, mut cwe_data: Vec<CWEDetails>, args: &Args) -> 
         while !prev_generation_cwes.is_empty() {
             // ROUND 3.1: Parent/Ancestor CWEs of View 1000 CVSS 4.0 scores
             for parent in &prev_generation_cwes {
-                let tmp_cves: Vec<CvssDataV40> = get_cve_data_by_weakness(conn, 4, *parent)?;
+                let tmp_cves = get_cve_data_by_weakness(conn, 4, *parent)?;
                 if args.verbose {
-                    println!("3.1: Found {} CVSS 4.0 CVEs.", tmp_cves.len());
+                    println!(
+                        "3.1: Found {} CVSS 4.0 CVEs. Source CWE-{parent}",
+                        tmp_cves.len()
+                    );
                 }
                 cves.extend(tmp_cves);
             }
@@ -1553,9 +1244,12 @@ fn score_from(conn: &Connection, mut cwe_data: Vec<CWEDetails>, args: &Args) -> 
             if cves.len() < MINIMUM_CVES_TO_COMPLETE_ROUND {
                 // ROUND 3.2: Parent/Ancestor CWEs of View 1000 CVSS 3.1 and 3.0 scores
                 for parent in &prev_generation_cwes {
-                    let tmp_cves: Vec<CvssDataV40> = get_cve_data_by_weakness(conn, 3, *parent)?;
+                    let tmp_cves = get_cve_data_by_weakness(conn, 3, *parent)?;
                     if args.verbose {
-                        println!("3.2: Found {} CVSS 3.0 and 3.1 CVEs.", tmp_cves.len());
+                        println!(
+                            "3.2: Found {} CVSS 3.0 and 3.1 CVEs. Source CWE-{parent}",
+                            tmp_cves.len()
+                        );
                     }
                     cves.extend(tmp_cves);
                 }
@@ -1564,9 +1258,12 @@ fn score_from(conn: &Connection, mut cwe_data: Vec<CWEDetails>, args: &Args) -> 
             if cves.len() < MINIMUM_CVES_TO_COMPLETE_ROUND {
                 // ROUND 3.3: Parent/Ancestor CWEs of View 1000 CVSS 2 scores
                 for parent in &prev_generation_cwes {
-                    let tmp_cves: Vec<CvssDataV40> = get_cve_data_by_weakness(conn, 2, *parent)?;
+                    let tmp_cves = get_cve_data_by_weakness(conn, 2, *parent)?;
                     if args.verbose {
-                        println!("3.3: Found {} CVSS 2 CVEs.", tmp_cves.len());
+                        println!(
+                            "3.3: Found {} CVSS 2 CVEs. Source CWE-{parent}",
+                            tmp_cves.len()
+                        );
                     }
                     cves.extend(tmp_cves);
                 }
@@ -1587,9 +1284,12 @@ fn score_from(conn: &Connection, mut cwe_data: Vec<CWEDetails>, args: &Args) -> 
                 processed_cwes.extend(sibling_cwes.clone());
 
                 for sibling in &sibling_cwes {
-                    let tmp_cves: Vec<CvssDataV40> = get_cve_data_by_weakness(conn, 4, *sibling)?;
+                    let tmp_cves = get_cve_data_by_weakness(conn, 4, *sibling)?;
                     if args.verbose {
-                        println!("3.4: Found {} CVSS 4.0 CVEs.", tmp_cves.len());
+                        println!(
+                            "3.4: Found {} CVSS 4.0 CVEs. Source CWE-{sibling}",
+                            tmp_cves.len()
+                        );
                     }
                     cves.extend(tmp_cves);
                 }
@@ -1597,10 +1297,12 @@ fn score_from(conn: &Connection, mut cwe_data: Vec<CWEDetails>, args: &Args) -> 
                 if cves.len() < MINIMUM_CVES_TO_COMPLETE_ROUND {
                     // ROUND 3.5: Cousin CWEs of View 1000 CVSS 3.0 and 3.1 scores
                     for sibling in &sibling_cwes {
-                        let tmp_cves: Vec<CvssDataV40> =
-                            get_cve_data_by_weakness(conn, 3, *sibling)?;
+                        let tmp_cves = get_cve_data_by_weakness(conn, 3, *sibling)?;
                         if args.verbose {
-                            println!("3.5: Found {} CVSS 3.0 and 3.1 CVEs.", tmp_cves.len());
+                            println!(
+                                "3.5: Found {} CVSS 3.0 and 3.1 CVEs. Source CWE-{sibling}",
+                                tmp_cves.len()
+                            );
                         }
                         cves.extend(tmp_cves);
                     }
@@ -1609,10 +1311,12 @@ fn score_from(conn: &Connection, mut cwe_data: Vec<CWEDetails>, args: &Args) -> 
                 if cves.len() < MINIMUM_CVES_TO_COMPLETE_ROUND {
                     // ROUND 3.6: Cousin CWEs of View 1000 CVSS 2.0 scores
                     for sibling in sibling_cwes {
-                        let tmp_cves: Vec<CvssDataV40> =
-                            get_cve_data_by_weakness(conn, 2, sibling)?;
+                        let tmp_cves = get_cve_data_by_weakness(conn, 2, sibling)?;
                         if args.verbose {
-                            println!("3.6: Found {} CVSS 2.0 CVEs.", tmp_cves.len());
+                            println!(
+                                "3.6: Found {} CVSS 2.0 CVEs. Source CWE-{sibling}",
+                                tmp_cves.len()
+                            );
                         }
                         cves.extend(tmp_cves);
                     }
@@ -1640,24 +1344,31 @@ fn score_from(conn: &Connection, mut cwe_data: Vec<CWEDetails>, args: &Args) -> 
         if args.verbose {
             println!("Unable to score with fewer than {MINIMUM_CVES_TO_SCORE} CVEs.");
         } else {
-            write_score_record(cwe_data_flatened, "N/A", 0.0)?;
+            write_score_record(Some(details), "N/A", 0.0)?;
         }
         return Ok(());
     }
 
     if args.verbose {
         println!("Scoring with {} CVEs in memory.", cves.len());
+        if direct_count < MINIMUM_CVES_TO_SCORE {
+            println!(
+                "Only {direct_count} direct CVEs for CWE-{}. Check whether the {} CVEs from related weaknesses apply to this finding.",
+                details.id,
+                cves.len() - direct_count
+            );
+        }
         // List CVEs used in scoring
-        let mut tmp_cves: Vec<String> = cves.iter().map(|c| c.vector_string.clone()).collect();
+        let mut tmp_cves: Vec<_> = cves.keys().collect();
         tmp_cves.sort();
         for cve in &tmp_cves {
             println!("CVE: {cve}");
         }
     }
 
-    let temp_cvss4 = CvssDataV40 {
+    let metrics = BaseMetrics {
         attack_vector: mode(
-            cves.iter().map(|c| c.attack_vector.clone()),
+            cves.values().map(|c| c.attack_vector.clone()),
             vec![
                 "NETWORK".to_string(),
                 "ADJACENT".to_string(),
@@ -1666,19 +1377,19 @@ fn score_from(conn: &Connection, mut cwe_data: Vec<CWEDetails>, args: &Args) -> 
             ],
         ),
         attack_complexity: mode(
-            cves.iter().map(|c| c.attack_complexity.clone()),
+            cves.values().map(|c| c.attack_complexity.clone()),
             vec!["LOW".to_string(), "HIGH".to_string()],
         ),
         attack_requirements: mode(
-            cves.iter().map(|c| c.attack_requirements.clone()),
+            cves.values().map(|c| c.attack_requirements.clone()),
             vec!["NONE".to_string(), "PRESENT".to_string()],
         ),
         privileges_required: mode(
-            cves.iter().map(|c| c.privileges_required.clone()),
+            cves.values().map(|c| c.privileges_required.clone()),
             vec!["NONE".to_string(), "LOW".to_string(), "HIGH".to_string()],
         ),
         user_interaction: mode(
-            cves.iter().map(|c| c.user_interaction.clone()),
+            cves.values().map(|c| c.user_interaction.clone()),
             vec![
                 "NONE".to_string(),
                 "PASSIVE".to_string(),
@@ -1686,223 +1397,92 @@ fn score_from(conn: &Connection, mut cwe_data: Vec<CWEDetails>, args: &Args) -> 
             ],
         ),
         vuln_confidentiality_impact: mean_impact(
-            cves.iter().map(|c| c.vuln_confidentiality_impact.clone()),
-            cwe_data_flatened.confidentiality,
+            cves.values().map(|c| c.vuln_confidentiality_impact.clone()),
+            details.confidentiality,
         ),
         vuln_integrity_impact: mean_impact(
-            cves.iter().map(|c| c.vuln_integrity_impact.clone()),
-            cwe_data_flatened.integrity,
+            cves.values().map(|c| c.vuln_integrity_impact.clone()),
+            details.integrity,
         ),
         vuln_availability_impact: mean_impact(
-            cves.iter().map(|c| c.vuln_availability_impact.clone()),
-            cwe_data_flatened.availability,
+            cves.values().map(|c| c.vuln_availability_impact.clone()),
+            details.availability,
         ),
         sub_confidentiality_impact: mean_impact(
-            cves.iter().map(|c| c.sub_confidentiality_impact.clone()),
+            cves.values().map(|c| c.sub_confidentiality_impact.clone()),
             true,
         ),
         sub_integrity_impact: mean_impact(
-            cves.iter().map(|c| c.sub_integrity_impact.clone()),
+            cves.values().map(|c| c.sub_integrity_impact.clone()),
             true,
         ),
         sub_availability_impact: mean_impact(
-            cves.iter().map(|c| c.sub_availability_impact.clone()),
+            cves.values().map(|c| c.sub_availability_impact.clone()),
             true,
         ),
-        exploit_maturity: "NOT_DEFINED".to_string(),
-        confidentiality_requirement: "NOT_DEFINED".to_string(),
-        integrity_requirement: "NOT_DEFINED".to_string(),
-        availability_requirement: "NOT_DEFINED".to_string(),
-        modified_attack_vector: "NOT_DEFINED".to_string(),
-        modified_attack_complexity: "NOT_DEFINED".to_string(),
-        modified_attack_requirements: "NOT_DEFINED".to_string(),
-        modified_privileges_required: "NOT_DEFINED".to_string(),
-        modified_user_interaction: "NOT_DEFINED".to_string(),
-        modified_vuln_confidentiality_impact: "NOT_DEFINED".to_string(),
-        modified_vuln_integrity_impact: "NOT_DEFINED".to_string(),
-        modified_vuln_availability_impact: "NOT_DEFINED".to_string(),
-        modified_sub_confidentiality_impact: "NOT_DEFINED".to_string(),
-        modified_sub_integrity_impact: "NOT_DEFINED".to_string(),
-        modified_sub_availability_impact: "NOT_DEFINED".to_string(),
-        safety: "NOT_DEFINED".to_string(),
-        automatable: "NOT_DEFINED".to_string(),
-        provider_urgency: "NOT_DEFINED".to_string(),
-        recovery: "NOT_DEFINED".to_string(),
-        value_density: "NOT_DEFINED".to_string(),
-        vulnerability_response_effort: "NOT_DEFINED".to_string(),
-        // Environmental metrics and modified metrics are obtained from the program, not from the NVD.
-        /*exploit_maturity: mode(cves.iter().map(|c| c.exploit_maturity.clone()), vec!["ATTACKED".to_string(), "PROOF_OF_CONCEPT".to_string(), "UNREPORTED".to_string(), "NOT_DEFINED".to_string()]),
-        confidentiality_requirement: mode(cves.iter().map(|c| c.confidentiality_requirement.clone()), vec!["HIGH".to_string(), "MEDIUM".to_string(), "LOW".to_string(), "NOT_DEFINED".to_string()]),
-        integrity_requirement: mode(cves.iter().map(|c| c.integrity_requirement.clone()), vec!["HIGH".to_string(), "MEDIUM".to_string(), "LOW".to_string(), "NOT_DEFINED".to_string()]),
-        availability_requirement: mode(cves.iter().map(|c| c.availability_requirement.clone()), vec!["HIGH".to_string(), "MEDIUM".to_string(), "LOW".to_string(), "NOT_DEFINED".to_string()]),
-        modified_attack_vector: mode(cves.iter().map(|c| c.modified_attack_vector.clone()), vec!["NETWORK".to_string(), "ADJACENT".to_string(), "LOCAL".to_string(), "PHYSICAL".to_string(), "NOT_DEFINED".to_string()]),
-        modified_attack_complexity: mode(cves.iter().map(|c| c.modified_attack_complexity.clone()), vec!["LOW".to_string(), "HIGH".to_string(), "NOT_DEFINED".to_string()]),
-        modified_attack_requirements: mode(cves.iter().map(|c| c.modified_attack_requirements.clone()), vec!["NONE".to_string(), "PRESENT".to_string(), "NOT_DEFINED".to_string()]),
-        modified_privileges_required: mode(cves.iter().map(|c| c.modified_privileges_required.clone()), vec!["NONE".to_string(), "LOW".to_string(), "HIGH".to_string(), "NOT_DEFINED".to_string()]),
-        modified_user_interaction: mode(cves.iter().map(|c| c.modified_user_interaction.clone()), vec!["NONE".to_string(), "PASSIVE".to_string(), "ACTIVE".to_string(), "NOT_DEFINED".to_string()]),
-        modified_vuln_confidentiality_impact: mode(cves.iter().map(|c| c.modified_vuln_confidentiality_impact.clone()), vec!["HIGH".to_string(), "LOW".to_string(), "NONE".to_string(), "NOT_DEFINED".to_string()]),
-        modified_vuln_integrity_impact: mode(cves.iter().map(|c| c.modified_vuln_integrity_impact.clone()), vec!["HIGH".to_string(), "LOW".to_string(), "NONE".to_string(), "NOT_DEFINED".to_string()]),
-        modified_vuln_availability_impact: mode(cves.iter().map(|c| c.modified_vuln_availability_impact.clone()), vec!["HIGH".to_string(), "LOW".to_string(), "NONE".to_string(), "NOT_DEFINED".to_string()]),
-        modified_sub_confidentiality_impact: mode(cves.iter().map(|c| c.modified_sub_confidentiality_impact.clone()), vec!["HIGH".to_string(), "LOW".to_string(), "NONE".to_string(), "NOT_DEFINED".to_string()]),
-        modified_sub_integrity_impact: mode(cves.iter().map(|c| c.modified_sub_integrity_impact.clone()), vec!["HIGH".to_string(), "LOW".to_string(), "NONE".to_string(), "NOT_DEFINED".to_string()]),
-        modified_sub_availability_impact: mode(cves.iter().map(|c| c.modified_sub_availability_impact.clone()), vec!["HIGH".to_string(), "LOW".to_string(), "NONE".to_string(), "NOT_DEFINED".to_string()]),
-        safety: mode(cves.iter().map(|c| c.safety.clone()), vec!["PRESENT".to_string(), "NEGLIGIBLE".to_string(), "NOT_DEFINED".to_string()]),
-        automatable: mode(cves.iter().map(|c| c.automatable.clone()), vec!["YES".to_string(), "NO".to_string(), "NOT_DEFINED".to_string()]),
-        provider_urgency: mode(cves.iter().map(|c| c.provider_urgency.clone()), vec!["RED".to_string(), "AMBER".to_string(), "GREEN".to_string(), "CLEAR".to_string(), "NOT_DEFINED".to_string()]),
-        recovery: mode(cves.iter().map(|c| c.recovery.clone()), vec!["AUTOMATIC".to_string(), "USER".to_string(), "IRRECOVERABLE".to_string(), "NOT_DEFINED".to_string()]),
-        value_density: mode(cves.iter().map(|c| c.value_density.clone()), vec!["DIFFUSE".to_string(), "CONCENTRATED".to_string(), "NOT_DEFINED".to_string()]),
-        vulnerability_response_effort: mode(cves.iter().map(|c| c.vulnerability_response_effort.clone()), vec!["LOW".to_string(), "MODERATE".to_string(), "HIGH".to_string(), "NOT_DEFINED".to_string()]),*/
-        version: "4".to_string(),
-        base_score: 0.0,
-        base_severity: String::new(),
-        vector_string: String::new(),
     };
 
     if args.verbose {
-        println!("\nCVSS Vector Analysis (Mode):");
-        println!("  Attack Vector: {}", temp_cvss4.attack_vector);
-        println!("  Attack Complexity: {}", temp_cvss4.attack_complexity);
-        println!("  Attack Requirements: {}", temp_cvss4.attack_requirements);
-        println!("  Privileges Required: {}", temp_cvss4.privileges_required);
-        println!("  User Interaction: {}", temp_cvss4.user_interaction);
+        println!("\nCVSS base metrics (modes and categorical means):");
+        println!("  Attack Vector: {}", metrics.attack_vector);
+        println!("  Attack Complexity: {}", metrics.attack_complexity);
+        println!("  Attack Requirements: {}", metrics.attack_requirements);
+        println!("  Privileges Required: {}", metrics.privileges_required);
+        println!("  User Interaction: {}", metrics.user_interaction);
         println!(
             "  Vulnerable Confidentiality Impact: {}",
-            temp_cvss4.vuln_confidentiality_impact
+            metrics.vuln_confidentiality_impact
         );
         println!(
             "  Vulnerable Integrity Impact: {}",
-            temp_cvss4.vuln_integrity_impact
+            metrics.vuln_integrity_impact
         );
         println!(
             "  Vulnerable Availability Impact: {}",
-            temp_cvss4.vuln_availability_impact
+            metrics.vuln_availability_impact
         );
         println!(
             "  Subsystem Confidentiality Impact: {}",
-            temp_cvss4.sub_confidentiality_impact
+            metrics.sub_confidentiality_impact
         );
         println!(
             "  Subsystem Integrity Impact: {}",
-            temp_cvss4.sub_integrity_impact
+            metrics.sub_integrity_impact
         );
         println!(
             "  Subsystem Availability Impact: {}",
-            temp_cvss4.sub_availability_impact
-        );
-        println!("  Exploit Maturity: {}", temp_cvss4.exploit_maturity);
-        println!(
-            "  Confidentiality Requirement: {}",
-            temp_cvss4.confidentiality_requirement
-        );
-        println!(
-            "  Integrity Requirement: {}",
-            temp_cvss4.integrity_requirement
-        );
-        println!(
-            "  Availability Requirement: {}",
-            temp_cvss4.availability_requirement
-        );
-        println!(
-            "  Modified Attack Vector: {}",
-            temp_cvss4.modified_attack_vector
-        );
-        println!(
-            "  Modified Attack Complexity: {}",
-            temp_cvss4.modified_attack_complexity
-        );
-        println!(
-            "  Modified Attack Requirements: {}",
-            temp_cvss4.modified_attack_requirements
-        );
-        println!(
-            "  Modified Privileges Required: {}",
-            temp_cvss4.modified_privileges_required
-        );
-        println!(
-            "  Modified User Interaction: {}",
-            temp_cvss4.modified_user_interaction
-        );
-        println!(
-            "  Modified Vulnerable Confidentiality Impact: {}",
-            temp_cvss4.modified_vuln_confidentiality_impact
-        );
-        println!(
-            "  Modified Vulnerable Integrity Impact: {}",
-            temp_cvss4.modified_vuln_integrity_impact
-        );
-        println!(
-            "  Modified Vulnerable Availability Impact: {}",
-            temp_cvss4.modified_vuln_availability_impact
-        );
-        println!(
-            "  Modified Subsystem Confidentiality Impact: {}",
-            temp_cvss4.modified_sub_confidentiality_impact
-        );
-        println!(
-            "  Modified Subsystem Integrity Impact: {}",
-            temp_cvss4.modified_sub_integrity_impact
-        );
-        println!(
-            "  Modified Subsystem Availability Impact: {}",
-            temp_cvss4.modified_sub_availability_impact
-        );
-        println!("  Safety: {}", temp_cvss4.safety);
-        println!("  Automatable: {}", temp_cvss4.automatable);
-        println!("  Provider Urgency: {}", temp_cvss4.provider_urgency);
-        println!("  Recovery: {}", temp_cvss4.recovery);
-        println!("  Value Density: {}", temp_cvss4.value_density);
-        println!(
-            "  Vulnerability Response Effort: {}",
-            temp_cvss4.vulnerability_response_effort
+            metrics.sub_availability_impact
         );
     }
-
-    let vector_string = format!(
-        "CVSS:4.0/AV:{}/AC:{}/AT:{}/PR:{}/UI:{}/VC:{}/VI:{}/VA:{}/SC:{}/SI:{}/SA:{}", // /E:{}/CR:{}/IR:{}/AR:{}/MAV:{}/MAC:{}/MAT:{}/MPR:{}/MUI:{}/MVC:{}/MVI:{}/MVA:{}/MSC:{}/MSI:{}/MSA:{}/S:{}/AU:{}/U:{}/R:{}/V:{}/RE:{}",
-        map_metric(&temp_cvss4.attack_vector)?,
-        map_metric(&temp_cvss4.attack_complexity)?,
-        map_metric(&temp_cvss4.attack_requirements)?,
-        map_metric(&temp_cvss4.privileges_required)?,
-        map_metric(&temp_cvss4.user_interaction)?,
-        map_metric(&temp_cvss4.vuln_confidentiality_impact)?,
-        map_metric(&temp_cvss4.vuln_integrity_impact)?,
-        map_metric(&temp_cvss4.vuln_availability_impact)?,
-        map_metric(&temp_cvss4.sub_confidentiality_impact)?,
-        map_metric(&temp_cvss4.sub_integrity_impact)?,
-        map_metric(&temp_cvss4.sub_availability_impact)?,
-        /*map_metric(&temp_cvss4.exploit_maturity)?
-        map_metric(&temp_cvss4.confidentiality_requirement)?,
-        map_metric(&temp_cvss4.integrity_requirement)?,
-        map_metric(&temp_cvss4.availability_requirement)?,
-        map_metric(&temp_cvss4.modified_attack_vector)?,
-        map_metric(&temp_cvss4.modified_attack_complexity)?,
-        map_metric(&temp_cvss4.modified_attack_requirements)?,
-        map_metric(&temp_cvss4.modified_privileges_required)?,
-        map_metric(&temp_cvss4.modified_user_interaction)?,
-        map_metric(&temp_cvss4.modified_vuln_confidentiality_impact)?,
-        map_metric(&temp_cvss4.modified_vuln_integrity_impact)?,
-        map_metric(&temp_cvss4.modified_vuln_availability_impact)?,
-        map_metric(&temp_cvss4.modified_sub_confidentiality_impact)?,
-        map_metric(&temp_cvss4.modified_sub_integrity_impact)?,
-        map_metric(&temp_cvss4.modified_sub_availability_impact)?,
-        map_metric(&temp_cvss4.safety)?,
-        map_metric(&temp_cvss4.automatable)?,
-        map_metric(&temp_cvss4.provider_urgency)?,
-        map_metric(&temp_cvss4.recovery)?,
-        map_metric(&temp_cvss4.value_density)?,
-        map_metric(&temp_cvss4.vulnerability_response_effort)?*/
-    );
+    let vector_string = metrics.vector()?;
 
     if args.verbose {
+        if [
+            &metrics.vuln_confidentiality_impact,
+            &metrics.vuln_integrity_impact,
+            &metrics.vuln_availability_impact,
+            &metrics.sub_confidentiality_impact,
+            &metrics.sub_integrity_impact,
+            &metrics.sub_availability_impact,
+        ]
+        .iter()
+        .all(|impact| impact.as_str() == "NONE")
+        {
+            if details.confidentiality || details.integrity || details.availability {
+                println!(
+                    "All applicable impact means fell below 0.33. Review the selected CVEs before using this zero estimate."
+                );
+            } else {
+                println!(
+                    "The declared scopes enable no vulnerable-system impacts. Review the catalog scopes before using this zero estimate."
+                );
+            }
+        }
         println!("Scoring VS: {vector_string}");
-        println!("Abstraction: {}", cwe_data_flatened.abstraction);
+        println!("Abstraction: {}", details.abstraction);
         score_from_vector(&vector_string, args)?;
     } else {
-        write_score_record(
-            cwe_data_flatened,
-            &vector_string,
-            score_value(&vector_string)?,
-        )?;
+        write_score_record(Some(details), &vector_string, score_value(&vector_string)?)?;
     }
 
     Ok(())
