@@ -41,7 +41,6 @@ View 1000 and excludes groupings, views, and deprecated entries.
 **Rebuild the database** to pick up the new catalog, STIGWE defaults, and
 corrected primary CVE mappings. The mapping directions have separate defaults.
 For example, CWE-1478 maps to SV-222606, while that rule defaults to CWE-20.
-See the [CWE 5.1 score audit](doc/cwe-5.1-audit.md) for coverage and limitations.
 
 ```bash
 # Build database with default settings (writes to ./stitch.db)
